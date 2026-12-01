@@ -5,11 +5,14 @@
  *  - Dvouúrovňový buffer:
  *      RTC RAM  — vrstva0 (1min) + vrstva1 (10min), pokrytí ~7 hodin
  *                 přežije deep sleep, reset při výpadku napájení
- *      NVS flash — vrstva2 (1hod), pokrytí 150 dní
+ *      NVS flash — vrstva2 (1hod), pokrytí 150 hodin
  *                 přežije výpadek napájení, lazy load
- *  - Batch CSV POST (HTTPS) pro všechny 3 servery
+ *  - Batch CSV POST (HTTPS) pro všechny 3 servery — jeden POST na server (NVS + RTC chronologicky)
  *  - Per-server buffer tracking (každý server ví co mu bylo odesláno)
+ *  - Úrovně napájení podle baterie (POWER_LEVELS): interval odesílání i perioda měření
+ *  - Časový rozpočet na síť (NET_BUDGET_SEC), rychlé WiFi připojení, NTP 1× za hodinu
  *  - Debug levely 0-3, detekce USB připojení
+ *  - Testy: test.h (TEST_UNIT, TEST_SIM, …)
  *
  * Board:   ESP32-C3 Dev Module
  * Konfigurace: config.h
@@ -21,6 +24,8 @@
 
 // Interní kód: HTTP 400 + staré datum → přeskočit nejstarší záznam (viz HTTP_STALE_RESPONSE)
 #define HTTP_STALE  (-2)
+// Interní kód: vyčerpán časový rozpočet na síť (NET_BUDGET_SEC) → POST se nespustil
+#define HTTP_BUDGET (-3)
 
 #include "config.h"
 #include "pinout.h"
@@ -29,6 +34,7 @@
 #endif
 #include <Wire.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <WiFiManager.h>
@@ -41,7 +47,7 @@
 // hardwarové konstanty
 #define BME280_ADDR  0x77
 #define ADC_TO_BATV  1.7857f   // kalibrováno: 2240 mV ADC = 4.0 V
-#define RTC_MAGIC    0x4D455447UL  // "METG" — detekce výpadku napájení (zvýšit při změně struktury)
+#define RTC_MAGIC    0x4D455449UL  // "METI" — detekce výpadku napájení (zvýšit při změně struktury)
 
 // sizeof = 40 B (4+1+1+1+1 + 8×4)
 struct Measurement {
@@ -64,9 +70,16 @@ struct Measurement {
 RTC_DATA_ATTR uint32_t    rtcMagic       = 0;      // detekce výpadku napájení
 RTC_DATA_ATTR uint16_t    bufferCount    = 0;
 RTC_DATA_ATTR uint32_t    bootCount      = 0;
-RTC_DATA_ATTR uint32_t    lastNTPTime    = 0;
-RTC_DATA_ATTR uint32_t    lastNTPBoot    = 0;
+RTC_DATA_ATTR uint32_t    lastNTPTime    = 0;      // Unix čas začátku bootu, ve kterém proběhl NTP sync
+RTC_DATA_ATTR uint64_t    msSinceNTP     = 0;      // součet skutečných délek cyklů od NTP syncu (ms)
+RTC_DATA_ATTR uint32_t    lastCycleMs    = 0;      // délka předchozího cyklu: běh + boot overhead + spánek (ms)
+// Úrovně napájení
+RTC_DATA_ATTR uint8_t     powerLevel     = 0;      // aktuální úroveň (index do POWER_LEVELS)
+RTC_DATA_ATTR float       batFilt        = 0.f;    // filtrované napětí baterie (EMA), 0 = neinicializováno
+RTC_DATA_ATTR uint8_t     measSinceSend  = 0;      // počet měření od posledního pokusu o odeslání
 RTC_DATA_ATTR bool        wifiConfigured = false;
+RTC_DATA_ATTR uint8_t     wifiChannel    = 0;      // kanál posledního AP (0 = neznámý → běžné připojení)
+RTC_DATA_ATTR uint8_t     wifiBssid[6]   = {0};    // BSSID posledního AP (pro rychlé připojení)
 // Per-server offsety pro RTC buffer
 RTC_DATA_ATTR uint8_t     s1Sent         = 0;
 RTC_DATA_ATTR uint8_t     s2Sent         = 0;
@@ -79,6 +92,7 @@ RTC_DATA_ATTR uint8_t     nvsCount       = 0;      // cache počtu záznamů v N
 // Diagnostika
 RTC_DATA_ATTR uint8_t     lastRunDuration = 0;  // délka předchozího cyklu v 0.1 s (uložena před spánkem)
 RTC_DATA_ATTR uint8_t     powerLossCnt    = 0;  // počet výpadků napájení (načten z NVS při powerLoss)
+RTC_DATA_ATTR uint32_t    lastOtaCheck    = 0;  // Unix čas poslední kontroly OTA (0 = zatím nekontrolováno)
 // Per-server statistiky selhání
 RTC_DATA_ATTR uint8_t     s1Fail         = 0;
 RTC_DATA_ATTR uint8_t     s2Fail         = 0;
@@ -89,7 +103,7 @@ RTC_DATA_ATTR int16_t     s3LastCode     = 0;
 RTC_DATA_ATTR Measurement buffer[BUFFER_MAX];
 
 // NVS flash buffer — hodinové průměry, lazy load
-static Measurement nvsLocalBuf[FLASH_MAX];  // 5 400 B, načten z NVS při potřebě
+static Measurement nvsLocalBuf[FLASH_MAX];  // 6 000 B, načten z NVS při potřebě
 static bool        nvsLoaded = false;
 
 // senzory
@@ -106,12 +120,79 @@ static uint8_t debugLevel = 0;
 
 #include "test.h"
 
+// OTA aktivní jen s OTA_URL v secrets.h a mimo testy (TEST_UNIT / TEST_SIM)
+#if defined(OTA_ENABLE) && defined(OTA_URL) && !defined(TEST_UNIT) && !defined(TEST_SIM)
+#define OTA_ACTIVE
+#include <Update.h>
+#endif
+
 // ----------------------------------------
 // Timestamp
 
+// Odhad Unix času začátku aktuálního bootu: NTP čas + součet skutečných délek cyklů
+// (funguje i při proměnné periodě měření podle úrovně napájení)
 uint32_t getCurrentTimestamp() {
     if (lastNTPTime == 0) return 0;
-    return lastNTPTime + (bootCount - lastNTPBoot) * SLEEP_SEC;
+    return lastNTPTime + (uint32_t)(msSinceNTP / 1000ULL);
+}
+
+// ----------------------------------------
+// Časový rozpočet na síť (WiFi + NTP + POSTy v jednom bootu)
+
+static unsigned long netDeadlineMs = 0;
+
+static void netBudgetSet(uint32_t ms) {
+    netDeadlineMs = millis() + ms;
+}
+
+static void netBudgetStart() {
+    netBudgetSet(NET_BUDGET_SEC * 1000UL);
+}
+
+// Je čas na NTP sync? (jen jednou za NTP_SYNC_INTERVAL_SEC; v simulaci zkráceno)
+bool ntpSyncDue() {
+    if (lastNTPTime == 0) return true;
+    uint32_t interval = NTP_SYNC_INTERVAL_SEC;
+#ifdef TEST_SIM
+    interval /= SIM_TIME_SCALE;
+    if (interval == 0) interval = 1;
+#endif
+    return (getCurrentTimestamp() - lastNTPTime) >= interval;
+}
+
+// Rozhodne, zda v tomto bootu odesílat: každé sendEvery-té měření; vždy pokud ještě
+// není čas (NTP) nebo je potřeba portál. Při pokusu vynuluje počítadlo (i při neúspěchu).
+bool decideSend(uint8_t sendEvery) {
+    if (measSinceSend < 255) measSinceSend++;
+    bool want = (measSinceSend >= sendEvery) || lastNTPTime == 0 || !wifiConfigured;
+    if (want) measSinceSend = 0;
+    return want;
+}
+
+// Započítat výpadek napájení? Pod PLOSS_MIN_BAT_V jde o restart při vybité baterii → ne
+bool countPowerLoss(float v) {
+    return v >= PLOSS_MIN_BAT_V;
+}
+
+// Je čas na kontrolu OTA? (1× za OTA_CHECK_INTERVAL_SEC, při OTA_CHECK_EVERY_BOOT vždy)
+bool otaDue() {
+#ifdef OTA_CHECK_EVERY_BOOT
+    return true;
+#else
+    uint32_t now = getCurrentTimestamp();
+    if (lastOtaCheck == 0 || now < lastOtaCheck) return true;   // první kontrola / skok času zpět
+    return (now - lastOtaCheck) >= OTA_CHECK_INTERVAL_SEC;
+#endif
+}
+
+// Noc podle ALS → UV se neměří (UV_SKIP_ALS_BELOW = 0 → nikdy)
+bool uvSkipByAls(float als) {
+    return als >= 0.f && als < UV_SKIP_ALS_BELOW;
+}
+
+static uint32_t netTimeLeftMs() {
+    long left = (long)(netDeadlineMs - millis());
+    return left > 0 ? (uint32_t)left : 0;
 }
 
 String formatTimestamp(uint32_t ts) {
@@ -132,6 +213,29 @@ float readBatVoltage() {
     float v = (float)mv * ADC_TO_BATV / 1000.0f;
     DLOG(2, "  Baterie: %u mV → %.3f V\n", mv, v);
     return v;
+}
+
+// Určí úroveň napájení z napětí baterie (EMA filtr + hystereze), vrací index do POWER_LEVELS
+uint8_t updatePowerLevel(float v) {
+    if (powerLevel >= POWER_LEVEL_COUNT) powerLevel = 0;
+    if (v < BAT_VALID_MIN) {
+        DLOG(1, "  [!] Napětí %.2f V mimo rozsah — úroveň L%u beze změny\n", v, powerLevel);
+        return powerLevel;
+    }
+    batFilt = (batFilt < BAT_VALID_MIN) ? v : batFilt + BAT_FILTER_ALPHA * (v - batFilt);
+
+    uint8_t lvl = powerLevel;
+    // dolů: hned při poklesu pod práh další úrovně
+    while (lvl + 1 < POWER_LEVEL_COUNT && batFilt < POWER_LEVELS[lvl + 1].vBelow) lvl++;
+    // nahoru: až při překročení prahu aktuální úrovně + hystereze
+    while (lvl > 0 && batFilt > POWER_LEVELS[lvl].vBelow + BAT_HYST_V) lvl--;
+
+    if (lvl != powerLevel)
+        DLOG(1, "  Úroveň napájení: L%u → L%u  (%.3f V)\n", powerLevel, lvl, batFilt);
+    powerLevel = lvl;
+    DLOG(2, "  Napájení: %.3f V (filtr %.3f V)  →  L%u: měření %u s, odeslání každé %u. měření\n",
+         v, batFilt, lvl, POWER_LEVELS[lvl].periodSec, POWER_LEVELS[lvl].sendEvery);
+    return lvl;
 }
 
 // ----------------------------------------
@@ -161,45 +265,132 @@ void readBME280(Measurement& m) {
     DLOG(2, "  BME280: P=%.2f hPa\n", m.pressure);
 }
 
+// Přepne LTR390 do režimu přes standby — první dokončené měření je pak určitě
+// z nového režimu (bez rizika starého DATA_STATUS z předchozího režimu)
+static void ltrStartMode(ltr390_mode_t mode) {
+    ltr.enable(false);
+    ltr.setMode(mode);
+    ltr.newDataAvailable();   // čtení MAIN_STATUS vyčistí starý DATA_STATUS
+    ltr.readUVS();            // (a pro jistotu i přečtení datového registru)
+    ltr.enable(true);
+}
+
+// Polling na nová data místo pevného delay — skončí hned po dokončení měření
+static bool ltrWaitData() {
+    unsigned long t0 = millis();
+    while (millis() - t0 < LTR_DATA_TIMEOUT_MS) {
+        if (ltr.newDataAvailable()) return true;
+        delay(5);
+    }
+    return false;
+}
+
 void readLTR390(Measurement& m) {
+    unsigned long t0 = millis();
     ltr.setGain(LTR390_GAIN_6);
     ltr.setResolution(LTR390_RESOLUTION_18BIT);
-    DPRINT(2, "  LTR390: UVS...");
-    ltr.setMode(LTR390_MODE_UVS);
-    ltr.readUVS();   // vyčistí DATA_STATUS ze starého ALS měření (jinak vrátí 0)
-    delay(600);      // čekej na čerstvé UV měření (18bit = 100ms integrace + rezerva)
-    if (ltr.newDataAvailable()) {
-        m.uvs = ltr.readUVS();
-        DLOG(2, " %.2f\n", m.uvs);
-    } else { DLOGLN(2, " žádná data"); }
+
+    // ALS první — podle něj se rozhodne, zda má smysl měřit UV
     DPRINT(2, "  LTR390: ALS...");
-    ltr.setMode(LTR390_MODE_ALS);
-    delay(500);
-    if (ltr.newDataAvailable()) {
+    ltrStartMode(LTR390_MODE_ALS);
+    if (ltrWaitData()) {
         m.als = ltr.readALS();
-        DLOG(2, " %.2f\n", m.als);
-    } else { DLOGLN(2, " žádná data"); }
+        DLOG(2, " %.2f", m.als);
+    } else { DPRINT(2, " žádná data"); }
+
+    if (uvSkipByAls(m.als)) {
+        m.uvs = 0.f;   // noc → UV je 0, měření přeskočeno
+        DLOG(2, "  UVS: noc → 0  (%lu ms)\n", millis() - t0);
+    } else {
+        DPRINT(2, "  UVS...");
+        ltrStartMode(LTR390_MODE_UVS);
+        if (ltrWaitData()) {
+            m.uvs = ltr.readUVS();
+            DLOG(2, " %.2f", m.uvs);
+        } else { DPRINT(2, " žádná data"); }
+        DLOG(2, "  (%lu ms)\n", millis() - t0);
+    }
+    ltr.enable(false);
 }
 
 // ----------------------------------------
 // WiFi
 
+// Uloží kanál + BSSID připojeného AP do RTC pro rychlé připojení v dalším bootu
+static void saveWiFiChannel() {
+    const uint8_t* b = WiFi.BSSID();
+    int32_t ch = WiFi.channel();
+    if (b && ch > 0 && ch <= 14) {
+        memcpy(wifiBssid, b, 6);
+        wifiChannel = (uint8_t)ch;
+    } else {
+        wifiChannel = 0;
+    }
+}
+
+// Čeká na připojení max timeoutMs. abortOnFail = skončit hned při "AP nenalezen / selhalo"
+static bool waitWiFi(uint32_t timeoutMs, bool abortOnFail) {
+    unsigned long t0 = millis();
+    while (millis() - t0 < timeoutMs) {
+        wl_status_t st = WiFi.status();
+        if (st == WL_CONNECTED) return true;
+        if (abortOnFail && (st == WL_NO_SSID_AVAIL || st == WL_CONNECT_FAILED)) return false;
+        delay(20);
+    }
+    return false;
+}
+
+static bool wifiFastUsed = false;   // poslední připojení proběhlo rychlou cestou (diagnostika/test)
+
 bool connectWiFi() {
+    wifiFastUsed = false;
     WiFi.mode(WIFI_STA);
     if (!wifiConfigured) {
         DLOGLN(1, "  První spuštění — portál: AP=LaskaKitMeteo heslo=meteostation");
         WiFiManager wm;
         wm.setConfigPortalTimeout(180);
         bool ok = wm.autoConnect("LaskaKitMeteo", "meteostation");
-        if (ok) wifiConfigured = true;
+        if (ok) { wifiConfigured = true; saveWiFiChannel(); }
+        netBudgetStart();   // rozpočet na NTP + POSTy počítat až od konce portálu
         return ok;
     }
+
+    netBudgetStart();
+    unsigned long t0 = millis();
     DPRINT(1, "  WiFi");
-    WiFi.begin();
-    for (int i = 0; i < WIFI_TIMEOUT_SEC * 10; i++) {
-        if (WiFi.status() == WL_CONNECTED) { DLOGLN(1, " OK"); return true; }
-        if (i % 10 == 0) DPRINT(2, ".");
-        delay(100);
+
+    // Uložené credentials (z NVS, uložil je WiFiManager) — WiFi.SSID() je zde prázdné,
+    // proto se čtou přímo z konfigurace driveru
+    wifi_config_t conf = {};
+    char ssid[33] = {0}, pass[65] = {0};
+    bool haveCreds = (esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK && conf.sta.ssid[0] != 0);
+    if (haveCreds) {
+        memcpy(ssid, conf.sta.ssid,     32);
+        memcpy(pass, conf.sta.password, 64);
+        // Konfigurace jen do RAM — credentials v NVS zůstanou beze změny (bez BSSID zámku, bez opotřebení flash)
+        esp_wifi_set_storage(WIFI_STORAGE_RAM);
+    }
+
+    // 1) Rychlé připojení: známý kanál + BSSID → bez skenování všech kanálů
+    if (haveCreds && wifiChannel != 0) {
+        WiFi.begin(ssid, pass, wifiChannel, wifiBssid);
+        if (waitWiFi(WIFI_FAST_TIMEOUT_MS, true)) {
+            wifiFastUsed = true;
+            DLOG(1, " OK  (rychlé, kanál %u, %lu ms)\n", wifiChannel, millis() - t0);
+            return true;
+        }
+        DPRINT(1, " rychlé selhalo →");
+        WiFi.disconnect();
+        wifiChannel = 0;   // AP změnil kanál/BSSID → příště běžné připojení
+    }
+
+    // 2) Běžné připojení se skenováním
+    if (haveCreds) WiFi.begin(ssid, pass);
+    else           WiFi.begin();
+    if (waitWiFi(WIFI_TIMEOUT_SEC * 1000UL, false)) {
+        saveWiFiChannel();
+        DLOG(1, " OK  (kanál %u, %lu ms)\n", wifiChannel, millis() - t0);
+        return true;
     }
     DLOGLN(1, " TIMEOUT");
     return false;
@@ -208,22 +399,29 @@ bool connectWiFi() {
 // ----------------------------------------
 // NTP
 
-void syncNTP() {
+// Vrací true při úspěšném syncu
+bool syncNTP() {
     configTzTime(TIMEZONE, "pool.ntp.org", "time.nist.gov");
     DPRINT(2, "  NTP");
     time_t now = 0;
-    for (int i = 0; i < 30 && now < 1000000000UL; i++) {
+    for (int i = 0; i < 30 && now < 1000000000UL && netTimeLeftMs() > 0; i++) {
         if (i % 5 == 0) DPRINT(2, ".");
         delay(200);
         time(&now);
     }
     if (now > 1000000000UL) {
-        lastNTPTime = (uint32_t)now;
-        lastNTPBoot = bootCount;
-        DLOG(1, " OK: %s\n", formatTimestamp(lastNTPTime).c_str());
-    } else {
-        DLOGLN(1, " SELHALO");
+        uint32_t est = getCurrentTimestamp();   // dosavadní odhad času začátku bootu
+        // lastNTPTime = čas začátku bootu (millis() ≈ doba od startu) → msSinceNTP od nuly
+        lastNTPTime = (uint32_t)now - (uint32_t)(millis() / 1000UL);
+        msSinceNTP  = 0;
+        DLOG(1, " OK: %s\n", formatTimestamp((uint32_t)now).c_str());
+        if (est > 0)   // drift odhadu od posledního syncu (kladný = odhad se zpožďoval)
+            DLOG(1, "  NTP drift: %+ld s  (od minulého syncu)\n",
+                 (long)((int64_t)lastNTPTime - (int64_t)est));
+        return true;
     }
+    DLOGLN(1, " SELHALO");
+    return false;
 }
 
 // ----------------------------------------
@@ -475,21 +673,45 @@ void printCsvPreview(const String& csv, uint8_t rowCount) {
 int httpPostCsv(const char* label, const char* url, const String& csvBody,
                 uint8_t rowCount, uint8_t& failCount, int16_t& lastCode) {
     DLOG(1, "  [%s] %u řádků → %s\n", label, rowCount, url);
+
+    // Časový rozpočet — při nedostatku času POST nespouštět (= neúspěch, data zůstanou v bufferu)
+    uint32_t left = netTimeLeftMs();
+    if (left < NET_MIN_POST_MS) {
+        failCount++;
+        lastCode = HTTP_BUDGET;
+        DLOG(1, "    → rozpočet %u s vyčerpán — neodesláno  selhání #%u\n",
+             (unsigned)NET_BUDGET_SEC, failCount);
+        return HTTP_BUDGET;
+    }
+    uint32_t toMs = (left < HTTP_TIMEOUT_SEC * 1000UL) ? left : (uint32_t)(HTTP_TIMEOUT_SEC * 1000UL);
+
     if (debugLevel >= 3) {
         DLOGLN(3, "  ── CSV ──────────────────────────────────────");
         printCsvPreview(csvBody, rowCount);
         DLOGLN(3, "  ─────────────────────────────────────────────");
     }
-    WiFiClientSecure client;
-    client.setInsecure();
-    HTTPClient http;
+    int code;
+    String resp;
     unsigned long t = millis();
-    http.begin(client, url);
-    http.setTimeout(HTTP_TIMEOUT_SEC * 1000);
-    http.addHeader("Content-Type", "text/csv");
-    int code = http.POST(csvBody);
-    String resp = http.getString();
-    http.end();
+#ifdef TEST_HOOKS
+    if (httpMock) {
+        code = httpMock(label, csvBody, rowCount, resp);   // test: simulovaný server
+    } else
+#endif
+    {
+        WiFiClientSecure client;
+        client.setInsecure();
+        // Výchozí TLS handshake timeout je 120 s — při slabém signálu by POST visel 2 minuty
+        client.setHandshakeTimeout(max(1UL, (unsigned long)(toMs / 1000UL)));
+        HTTPClient http;
+        http.begin(client, url);
+        http.setConnectTimeout(toMs);
+        http.setTimeout(toMs);
+        http.addHeader("Content-Type", "text/csv");
+        code = http.POST(csvBody);
+        resp = http.getString();
+        http.end();
+    }
 
     lastCode = (int16_t)code;
     if (code == 200) {
@@ -538,39 +760,74 @@ void printQueueSummary(const Measurement* buf, uint8_t from, uint8_t total) {
     }
 }
 
-// Odešle NVS flash buffer (hodinové průměry) — nejdřív, před RTC daty
-void sendNvsBuffered(int rssi) {
-    if (nvsCount == 0) return;
-    uint8_t minSent = min({nvs1Sent, nvs2Sent, nvs3Sent});
-    if (minSent >= nvsCount) return;
+// Odešle NVS (hodinové průměry) + RTC (minutová/desetiminutová) data.
+// Pro každý server jeden POST se všemi neodeslanými řádky v chronologickém pořadí
+// (NVS je vždy starší než RTC). Díky tomu se RTC data nikdy neodešlou dřív než
+// starší NVS data — jinak by je server pak odmítl jako "older than last known value".
+// Při delší frontě se posílá po částech max. SEND_MAX_ROWS řádků.
+void sendAllBuffered(int rssi) {
+    uint8_t nvsMinSent = min({nvs1Sent, nvs2Sent, nvs3Sent});
+    uint8_t rtcMinSent = min({s1Sent, s2Sent, s3Sent});
+    if (nvsMinSent < nvsCount) nvsEnsureLoaded();
 
-    nvsEnsureLoaded();
-    uint8_t pending = nvsCount - minSent;
-
-    DLOG(1, "[NVS fronta] %u/%u  (S1:%u S2:%u S3:%u odesláno | čeká: %u)\n",
-         nvsCount, (uint8_t)FLASH_MAX, nvs1Sent, nvs2Sent, nvs3Sent, pending);
-    if (debugLevel >= 2) {
-        printQueueSummary(nvsLocalBuf, minSent, pending);
-        DLOGLN(2, "");
+    uint8_t cnt0 = 0, cnt1 = 0;
+    for (uint16_t i = 0; i < bufferCount; i++) {
+        if      (buffer[i].tier == 0) cnt0++;
+        else if (buffer[i].tier == 1) cnt1++;
     }
 
-    auto sendNvsServer = [&](uint8_t srv, const char* label, const char* url,
-                              uint8_t& sent, uint8_t& fail, int16_t& lastCode) {
-        while (sent < nvsCount) {
-            String csv = buildCsvFrom(nvsLocalBuf, sent, nvsCount, srv, rssi);
-            int code = httpPostCsv(label, url, csv, nvsCount - sent, fail, lastCode);
-            if (code == 200)        { sent = nvsCount; return; }
-            else if (code == HTTP_STALE) sent++;   // přeskočit nejstarší, zkusit znovu
-            else                         return;   // jiná chyba → příští boot
+    if (nvsMinSent < nvsCount) {
+        DLOG(1, "[NVS fronta] %u/%u  (S1:%u S2:%u S3:%u odesláno | čeká: %u)\n",
+             nvsCount, (uint8_t)FLASH_MAX, nvs1Sent, nvs2Sent, nvs3Sent, nvsCount - nvsMinSent);
+        if (debugLevel >= 2) printQueueSummary(nvsLocalBuf, nvsMinSent, nvsCount - nvsMinSent);
+    }
+    DLOG(1, "[RTC fronta] %u/%u  [%u×1m %u×10m]  (S1:%u S2:%u S3:%u | čeká: %u)\n",
+         bufferCount, (uint8_t)BUFFER_MAX, cnt0, cnt1,
+         s1Sent, s2Sent, s3Sent, bufferCount - rtcMinSent);
+    if (debugLevel >= 2 && bufferCount > rtcMinSent)
+        printQueueSummary(buffer, rtcMinSent, bufferCount - rtcMinSent);
+    DLOGLN(2, "");
+
+    auto sendServer = [&](uint8_t srv, const char* label, const char* url,
+                          uint8_t& nvsSent, uint8_t& rtcSent,
+                          uint8_t& fail, int16_t& lastCode) {
+        while (nvsSent < nvsCount || rtcSent < bufferCount) {
+            // část: nejdřív NVS řádky, zbytek kapacity RTC řádky
+            uint16_t room = SEND_MAX_ROWS;
+            uint8_t  nN   = (uint8_t)min((uint16_t)(nvsCount - nvsSent), room);
+            room -= nN;
+            uint8_t  nR   = (uint8_t)min((uint16_t)(bufferCount - rtcSent), room);
+
+            String csv = buildCsvFrom(nvsLocalBuf, nvsSent, nvsSent + nN, srv, rssi);
+            if (nR > 0) {
+                if (csv.length() > 0) csv += '\n';
+                csv += buildCsvFrom(buffer, rtcSent, rtcSent + nR, srv, rssi);
+            }
+
+            int code = httpPostCsv(label, url, csv, nN + nR, fail, lastCode);
+            if (code == 200) {
+                nvsSent += nN;
+                rtcSent += nR;
+            } else if (code == HTTP_STALE) {
+                // přeskočit nejstarší řádek (nejdřív z NVS) a zkusit znovu
+                if (nvsSent < nvsCount) nvsSent++;
+                else                    rtcSent++;
+            } else {
+                return;   // jiná chyba / rozpočet → příští odesílací boot
+            }
         }
         DLOG(2, "  [%s] vše odesláno\n", label);
     };
 
-    sendNvsServer(1, "NVS/S1 T+RH+P",      serverName1, nvs1Sent, s1Fail, s1LastCode);
-    sendNvsServer(2, "NVS/S2 ALS+UV+AH",  serverName2, nvs2Sent, s2Fail, s2LastCode);
-    sendNvsServer(3, "NVS/S3 diagnostika", serverName3, nvs3Sent, s3Fail, s3LastCode);
+    sendServer(1, "S1 T+RH+P",      serverName1, nvs1Sent, s1Sent, s1Fail, s1LastCode);
+    sendServer(2, "S2 ALS+UV+AH",  serverName2, nvs2Sent, s2Sent, s2Fail, s2LastCode);
+    sendServer(3, "S3 diagnostika", serverName3, nvs3Sent, s3Sent, s3Fail, s3LastCode);
 
-    // Compact — smazat záznamy přijaté všemi třemi servery
+    if (s1Fail > 0 || s2Fail > 0 || s3Fail > 0)
+        DLOG(1, "  Selhání: S1=%u×(%d) S2=%u×(%d) S3=%u×(%d)\n",
+             s1Fail, s1LastCode, s2Fail, s2LastCode, s3Fail, s3LastCode);
+
+    // Compact NVS — smazat záznamy přijaté všemi třemi servery
     uint8_t compact = min({nvs1Sent, nvs2Sent, nvs3Sent});
     if (compact > 0) {
         memmove(nvsLocalBuf, nvsLocalBuf + compact,
@@ -580,49 +837,9 @@ void sendNvsBuffered(int rssi) {
         nvsFlush();
         DLOG(2, "  [NVS] Uvolněno %u hodinových záznamů, zbývá %u\n", compact, nvsCount);
     }
-}
-
-// Odešle RTC buffer (minutová + desetiminutová data)
-void sendAllBuffered(int rssi) {
-    uint8_t minSent = min({s1Sent, s2Sent, s3Sent});
-
-    uint8_t cnt0 = 0, cnt1 = 0;
-    for (uint16_t i = 0; i < bufferCount; i++) {
-        if      (buffer[i].tier == 0) cnt0++;
-        else if (buffer[i].tier == 1) cnt1++;
-    }
-
-    DLOG(1, "[RTC fronta] %u/%u  [%u×1m %u×10m]  (S1:%u S2:%u S3:%u | čeká: %u)\n",
-         bufferCount, (uint8_t)BUFFER_MAX, cnt0, cnt1,
-         s1Sent, s2Sent, s3Sent, bufferCount - minSent);
-
-    if (debugLevel >= 2 && bufferCount > minSent) {
-        printQueueSummary(buffer, minSent, bufferCount - minSent);
-        DLOGLN(2, "");
-    }
-
-    auto sendServer = [&](uint8_t srv, const char* label, const char* url,
-                          uint8_t& sent, uint8_t& fail, int16_t& lastCode) {
-        while (sent < bufferCount) {
-            String csv = buildCsvFrom(buffer, sent, bufferCount, srv, rssi);
-            int code = httpPostCsv(label, url, csv, bufferCount - sent, fail, lastCode);
-            if (code == 200)         { sent = bufferCount; return; }
-            else if (code == HTTP_STALE) sent++;   // přeskočit nejstarší, zkusit znovu
-            else                         return;   // jiná chyba → příští boot
-        }
-        DLOG(2, "  [%s] vše odesláno\n", label);
-    };
-
-    sendServer(1, "RTC/S1 T+RH+P",      serverName1, s1Sent, s1Fail, s1LastCode);
-    sendServer(2, "RTC/S2 ALS+UV+AH",  serverName2, s2Sent, s2Fail, s2LastCode);
-    sendServer(3, "RTC/S3 diagnostika", serverName3, s3Sent, s3Fail, s3LastCode);
-
-    if (s1Fail > 0 || s2Fail > 0 || s3Fail > 0)
-        DLOG(1, "  Selhání: S1=%u×(%d) S2=%u×(%d) S3=%u×(%d)\n",
-             s1Fail, s1LastCode, s2Fail, s2LastCode, s3Fail, s3LastCode);
 
     // Compact RTC — uvolní záznamy přijaté všemi třemi servery
-    uint8_t compact = min({s1Sent, s2Sent, s3Sent});
+    compact = min({s1Sent, s2Sent, s3Sent});
     if (compact > 0) {
         memmove(buffer, buffer + compact, (bufferCount - compact) * sizeof(Measurement));
         bufferCount -= compact;
@@ -630,6 +847,115 @@ void sendAllBuffered(int rssi) {
         DLOG(2, "  [RTC] Uvolněno %u slotů, zbývá %u\n", compact, bufferCount);
     }
 }
+
+// ----------------------------------------
+// OTA — aktualizace firmwaru z OTA_URL (.bin)
+//
+// Jeden GET: po hlavičkách se porovná ETag / Last-Modified / velikost s hodnotou z NVS
+// ("otatag"). Beze změny → spojení se zavře (stáhne se jen pár kB). Změna → stažení
+// do neaktivního OTA oddílu; po úspěchu se uloží nový tag a volající restartuje.
+// Při úplně první kontrole (prázdný tag v NVS) se tag jen uloží — předpokládá se, že
+// v zařízení už je firmware odpovídající souboru na serveru (nahrán přes USB).
+
+#ifdef OTA_ACTIVE
+static bool otaCheckAndUpdate() {
+    lastOtaCheck = getCurrentTimestamp();
+
+    Preferences p;
+    p.begin("meteo", true);
+    String oldTag = p.getString("otatag", "");
+    p.end();
+    auto saveTag = [](const String& tag) {
+        Preferences q;
+        q.begin("meteo", false);
+        q.putString("otatag", tag);
+        q.end();
+    };
+
+    WiFiClientSecure client;
+    client.setInsecure();
+    client.setHandshakeTimeout(HTTP_TIMEOUT_SEC);
+    HTTPClient http;
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);   // např. GitHub releases
+    const char* hdrs[] = {"ETag", "Last-Modified"};
+    http.collectHeaders(hdrs, 2);
+    if (!http.begin(client, OTA_URL)) {
+        DLOGLN(1, "  [OTA] chybná URL");
+        return false;
+    }
+    http.setConnectTimeout(HTTP_TIMEOUT_SEC * 1000UL);
+    http.setTimeout(HTTP_TIMEOUT_SEC * 1000UL);
+
+    unsigned long t0 = millis();
+    int code = http.GET();
+    if (code != 200) {
+        DLOG(1, "  [OTA] HTTP %d — kontrola selhala  (%lu ms)\n", code, millis() - t0);
+        http.end();
+        return false;
+    }
+    int len = http.getSize();
+    String tag = http.header("ETag");
+    if (tag.length() == 0) tag = http.header("Last-Modified");
+    if (tag.length() == 0) tag = String("len:") + len;
+    DLOG(2, "  [OTA] soubor %d B  tag %s  (uložený: %s)\n",
+         len, tag.c_str(), oldTag.length() ? oldTag.c_str() : "—");
+
+    if (tag == oldTag) {
+        DLOG(1, "  [OTA] beze změny  (%lu ms)\n", millis() - t0);
+        http.end();
+        return false;
+    }
+    if (oldTag.length() == 0) {
+        saveTag(tag);
+        DLOGLN(1, "  [OTA] první kontrola — tag uložen, aktualizace se neprovádí");
+        http.end();
+        return false;
+    }
+    if (len <= 0) {
+        DLOGLN(1, "  [OTA] server neposlal Content-Length — aktualizace zrušena");
+        http.end();
+        return false;
+    }
+    if (!Update.begin(len)) {
+        DLOG(1, "  [OTA] Update.begin selhal: %s (soubor %d B)\n", Update.errorString(), len);
+        http.end();
+        return false;
+    }
+
+    DLOG(1, "  [OTA] nový firmware %d B — stahuji…\n", len);
+    WiFiClient* s = http.getStreamPtr();
+    static uint8_t chunk[1024];
+    size_t total = 0;
+    unsigned long deadline = millis() + OTA_TIMEOUT_SEC * 1000UL;
+    while (total < (size_t)len && (long)(millis() - deadline) < 0) {
+        size_t avail = s->available();
+        if (avail == 0) {
+            if (!s->connected()) break;
+            delay(2);
+            continue;
+        }
+        int n = s->readBytes(chunk, avail < sizeof(chunk) ? avail : sizeof(chunk));
+        if (n <= 0) break;
+        if (Update.write(chunk, n) != (size_t)n) break;
+        total += n;
+    }
+    http.end();
+
+    if (total != (size_t)len) {
+        DLOG(1, "  [OTA] staženo jen %u/%d B (%s) — zrušeno\n", (unsigned)total, len,
+             Update.hasError() ? Update.errorString() : "timeout / spojení přerušeno");
+        Update.abort();
+        return false;
+    }
+    if (!Update.end()) {
+        DLOG(1, "  [OTA] chyba ověření: %s\n", Update.errorString());
+        return false;
+    }
+    saveTag(tag);
+    DLOG(1, "  [OTA] hotovo  %u B za %lu ms\n", (unsigned)total, millis() - t0);
+    return true;
+}
+#endif  // OTA_ACTIVE
 
 // ----------------------------------------
 // Vymazání bufferů — voláno z CLEAR_BUFFERS i z checkBootButton()
@@ -642,7 +968,7 @@ void clearAllBuffers() {
     nvsLoaded = true; nvsCount = 0;
     nvsFlush();       // zapíše cnt=0 do NVS
     nvsLoaded = false;
-    Serial.println("[clearAllBuffers] RTC buffer + NVS smazány.");
+    DLOGLN(1, "[clearAllBuffers] RTC buffer + NVS smazány.");
 }
 
 // ----------------------------------------
@@ -751,12 +1077,12 @@ void checkBootButton() {
         case 3:
             DLOGLN(1, "[Button] Factory reset bez WiFi (buffery + bootCount).");
             clearAllBuffers();
-            bootCount = 0; lastNTPTime = 0; lastNTPBoot = 0;
+            bootCount = 0; lastNTPTime = 0; msSinceNTP = 0;
             break;
         case 4:
             DLOGLN(1, "[Button] Factory reset úplný (buffery + bootCount + WiFi).");
             clearAllBuffers();
-            bootCount = 0; lastNTPTime = 0; lastNTPBoot = 0;
+            bootCount = 0; lastNTPTime = 0; msSinceNTP = 0;
             wifiConfigured = false;
             { WiFiManager wm; wm.resetSettings(); }
             break;
@@ -773,7 +1099,7 @@ void checkBootButton() {
     }
     rtcMagic = 0;
 
-    Serial.flush();
+    if (debugLevel > 0) Serial.flush();
     delay(200);
     esp_restart();
 }
@@ -788,9 +1114,12 @@ void setup() {
 
     WiFi.mode(WIFI_OFF);
     pinMode(PIN_ADC, INPUT);
+#if DEBUG_LEVEL > 0
     Serial.begin(115200);
-    delay(100);  // čas pro USB CDC enumeraci
+    // čekej na USB CDC enumeraci max USB_CDC_WAIT_MS — při připojeném USB skončí dřív
+    for (unsigned long t0 = millis(); !Serial && millis() - t0 < USB_CDC_WAIT_MS; ) delay(5);
     debugLevel = Serial ? DEBUG_LEVEL : 0;
+#endif  // DEBUG_LEVEL 0: Serial vůbec nestartuje, žádné čekání
 
 #if defined(HAS_BUTTON) && defined(HAS_NEOPIXEL)
     checkBootButton();
@@ -821,32 +1150,58 @@ void setup() {
         bufferCount   = 0;
         bootCount     = 0;
         lastNTPTime   = 0;
-        lastNTPBoot   = 0;
+        msSinceNTP    = 0;
+        lastCycleMs   = 0;
+        powerLevel    = 0;
+        batFilt       = 0.f;     // filtr se inicializuje prvním měřením napětí
+        measSinceSend = 0;
         s1Sent = s2Sent = s3Sent = 0;
         s1Fail = s2Fail = s3Fail = 0;
         s1LastCode = s2LastCode = s3LastCode = 0;
         nvs1Sent = nvs2Sent = nvs3Sent = 0;
         wifiConfigured  = true;  // předpokládáme uložené WiFi credentials z NVS
+        wifiChannel     = 0;     // kanál neznámý → první připojení běžné (se skenováním)
         lastRunDuration = 0;
+        lastOtaCheck    = 0;
         Preferences p;
         p.begin("meteo", false);
         nvsCount  = p.getUChar("cnt",    0);
         btnAction = p.getUChar("btnact", 0);
+        powerLossCnt = p.getUChar("ploss", 0);
         if (btnAction != 0) {
-            p.remove("btnact");
-            powerLossCnt = p.getUChar("ploss", 0);  // neinkrementuj — nebyl výpadek
+            p.remove("btnact");                     // neinkrementuj — nebyl výpadek
             if (btnAction == 1 || btnAction == 4) wifiConfigured = false;
         } else {
-            powerLossCnt = p.getUChar("ploss", 0);
-            if (powerLossCnt < 255) powerLossCnt++;
-            p.putUChar("ploss", powerLossCnt);
+            float bootV = readBatVoltage();
+            if (esp_reset_reason() == ESP_RST_SW) {
+                DLOGLN(1, "  SW restart (OTA / nový RTC_MAGIC) — výpadek nezapočítán");
+            } else if (countPowerLoss(bootV)) {
+                if (powerLossCnt < 255) powerLossCnt++;
+                p.putUChar("ploss", powerLossCnt);
+            } else {
+                DLOG(1, "  [!] Výpadek při %.2f V < %.2f V (vybitá baterie) — nezapočítán\n",
+                     bootV, PLOSS_MIN_BAT_V);
+            }
         }
         p.end();
     }
 
     bootCount++;
+    msSinceNTP += lastCycleMs;   // skutečná délka předchozího cyklu (proměnná perioda)
+    lastCycleMs = 0;
     setenv("TZ", TIMEZONE, 1);
     tzset();
+
+#ifdef TEST_UNIT
+    runUnitTests();   // nevrací se — po testech vypisuje souhrn
+#endif
+#ifdef TEST_SIM
+    if (powerLoss) simBoot = 0;
+    simBegin();       // první krok simulace: smaže buffery, nastaví výchozí stav
+#ifndef SIM_REAL_SEND
+    httpMock = simHttpMock;   // HTTP se neodesílá, simulovaný server vrací 200
+#endif
+#endif
 
     // záhlaví
     auto resetStr = [] {
@@ -871,6 +1226,12 @@ void setup() {
     DLOGLN(1, "║  LaskaKit Meteo Mini [EXPERIMENT]    ║");
 #endif
     DLOG(1,   "║  Boot #%-5lu  Reset: %-14s ║\n", (unsigned long)bootCount, resetStr());
+    DLOG(1,   "║  FW:   %-29s ║\n", FW_BUILD);
+#if defined(OTA_ENABLE) && !defined(OTA_URL)
+    DLOGLN(1, "║  OTA:  vypnuto (chybí OTA_URL)       ║");
+#elif defined(OTA_ACTIVE) && defined(OTA_CHECK_EVERY_BOOT)
+    DLOGLN(1, "║  OTA:  kontrola každý boot (VÝVOJ)   ║");
+#endif
     DLOG(1,   "║  RTC: %3u/%-3u   NVS: %3u/%-3u          ║\n",
          bufferCount, (uint8_t)BUFFER_MAX, nvsCount, (uint8_t)FLASH_MAX);
     if (lastNTPTime > 0)
@@ -904,6 +1265,9 @@ void setup() {
 
     // inicializace senzorů
     DLOGLN(2, "\n[Senzory]");
+#ifdef SIM_SENSORS
+    DLOGLN(1, "  [SIM_SENSORS] čidla se nečtou — náhodná data");
+#else
     bool shtOK = sht4.begin();
     bool bmeOK = bme.begin(BME280_ADDR);
     bool ltrOK = ltr.begin();
@@ -912,6 +1276,7 @@ void setup() {
     if (!shtOK || !bmeOK || !ltrOK)
         DLOG(1, "  [!] Senzor nedostupný: %s%s%s\n",
              shtOK ? "" : "SHT40 ", bmeOK ? "" : "BME280 ", ltrOK ? "" : "LTR390");
+#endif
 
     // měření
     DLOGLN(2, "\n[Měření]");
@@ -926,27 +1291,57 @@ void setup() {
     m.pcbTemp       = temperatureRead() + PCB_TEMP_OFFSET;
     DLOG(2, "  ESP32 PCB: %.1f°C\n", m.pcbTemp);
     m.timestamp     = getCurrentTimestamp();
+#ifdef SIM_SENSORS
+    simSensors(m);   // testovací deska bez čidel
+#else
     if (shtOK) readSHT40(m);
     if (bmeOK) readBME280(m);
     if (ltrOK) readLTR390(m);
+#endif
+
+#ifdef TEST_SIM
+    m.batVoltage = simVoltage(simBoot);   // simulované napětí baterie
+    DLOG(1, "  [SIM] krok %u/%u  napětí %.3f V\n", simBoot + 1, simTotalSteps(), m.batVoltage);
+#endif
+
+    // úroveň napájení → perioda měření + interval odesílání
+    DLOGLN(2, "\n[Napájení]");
+    const PowerLevel& pl = POWER_LEVELS[updatePowerLevel(m.batVoltage)];
+    bool wantSend = decideSend(pl.sendEvery);
+#if defined(OTA_ACTIVE) && defined(OTA_CHECK_EVERY_BOOT)
+    wantSend = true;   // VÝVOJ: OTA kontrola každý boot → WiFi vždy (vyšší spotřeba!)
+#endif
 
     // WiFi + NTP před uložením do bufferu, aby timestamp byl platný
     DLOGLN(2, "\n[WiFi]");
     //WiFiManager wm; wm.resetSettings();
     //wifiConfigured = false;
 
-    bool wifiConnected = connectWiFi();
+    bool wifiConnected = false;
+    bool ntpSynced     = false;
     int rssi = 0;
+    if (wantSend) {
+        wifiConnected = connectWiFi();
+    } else {
+        DLOG(1, "  přeskočeno (L%u) — odeslání za %u měření, data v bufferu\n",
+             powerLevel, pl.sendEvery - measSinceSend);
+    }
     if (wifiConnected) {
         rssi = WiFi.RSSI();
         DLOG(1, "  %s  RSSI:%d  IP:%s\n",
              WiFi.SSID().c_str(), rssi, WiFi.localIP().toString().c_str());
-        DLOGLN(2, "\n[NTP]");
-        syncNTP();
+        // NTP jen jednou za NTP_SYNC_INTERVAL_SEC — čas mezi tím odhaduje součet délek cyklů
+        if (ntpSyncDue()) {
+            DLOGLN(2, "\n[NTP]");
+            ntpSynced = syncNTP();
+        } else {
+            DLOG(2, "\n[NTP] přeskočeno — poslední sync před %lu s\n",
+                 (unsigned long)(getCurrentTimestamp() - lastNTPTime));
+        }
         // Opravit timestamp měření pokud při měření nebyl znám (lastNTPTime==0)
         if (m.timestamp == 0 && lastNTPTime > 0)
             m.timestamp = lastNTPTime;
-    } else {
+    } else if (wantSend) {
         DLOG(1, "  Offline — RTC: %u/%u  NVS: %u/%u\n",
              bufferCount, (uint8_t)BUFFER_MAX, nvsCount, (uint8_t)FLASH_MAX);
     }
@@ -991,9 +1386,28 @@ void setup() {
 #ifdef TEST_SEND
         sendTest();
 #else
-        sendNvsBuffered(rssi);   // nejdřív nejstarší NVS data (hodinové průměry)
-        sendAllBuffered(rssi);   // pak aktuální RTC data (minutová + desetiminutová)
-#endif 
+        sendAllBuffered(rssi);   // NVS (hodinové) + RTC data, jeden POST na server
+#endif
+#ifdef OTA_ACTIVE
+        // OTA až po odeslání dat; jen se známým časem a dostatečně nabitou baterií
+        if (lastNTPTime > 0 && otaDue()) {
+            if (batFilt >= OTA_MIN_BAT_V) {
+                DLOGLN(1, "\n[OTA]");
+                if (otaCheckAndUpdate()) {
+                    WiFi.disconnect(true);
+                    digitalWrite(PIN_I2C_PWR, LOW);
+                    // délka cyklu do restartu → msSinceNTP (čas pokračuje i v novém firmwaru)
+                    lastCycleMs = (millis() - startMs) + BOOT_OVERHEAD_MS;
+                    DLOGLN(1, "  [OTA] restart do nového firmwaru…");
+                    if (debugLevel > 0) Serial.flush();
+                    esp_restart();
+                }
+            } else {
+                DLOG(2, "\n[OTA] přeskočeno — baterie %.2f V < %.2f V\n",
+                     batFilt, OTA_MIN_BAT_V);
+            }
+        }
+#endif
         WiFi.disconnect(true);
     }
 
@@ -1006,11 +1420,23 @@ void setup() {
             ? (uint8_t)tenths
             : (uint8_t)min(135UL + elapsedMs / 1000UL, 255UL);
     }
-    uint64_t sleepUs = (SLEEP_SEC * 1000UL > elapsedMs + BOOT_OVERHEAD_MS)
-                       ? ((uint64_t)(SLEEP_SEC * 1000UL - elapsedMs - BOOT_OVERHEAD_MS)) * 1000ULL
-                       : (uint64_t)SLEEP_MIN_SEC * 1000000ULL;
-    DLOG(1, "\n[Spánek] běh:%lu ms → spánek:%llu ms\n\n", elapsedMs, sleepUs / 1000ULL);
-    esp_sleep_enable_timer_wakeup(sleepUs);
+    // perioda podle úrovně napájení; při překročení periody spát aspoň SLEEP_MIN_SEC
+    uint32_t periodMs   = (uint32_t)pl.periodSec * 1000UL;
+    uint32_t minSleepMs = (uint32_t)SLEEP_MIN_SEC * 1000UL;
+#ifdef TEST_SIM
+    periodMs   /= SIM_TIME_SCALE;   // simulace: zkrácené periody
+    minSleepMs /= SIM_TIME_SCALE;
+#endif
+    bool overrun = (periodMs <= elapsedMs + BOOT_OVERHEAD_MS);
+    uint32_t sleepMs = overrun ? minSleepMs : periodMs - elapsedMs - BOOT_OVERHEAD_MS;
+    lastCycleMs = elapsedMs + BOOT_OVERHEAD_MS + sleepMs;   // skutečná délka cyklu → msSinceNTP
+    DLOG(1, "\n[Spánek] L%u  běh:%lu ms → spánek:%lu ms\n\n",
+         powerLevel, elapsedMs, (unsigned long)sleepMs);
+#ifdef TEST_SIM
+    simRecord(m.batVoltage, wantSend, wifiConnected, ntpSynced, wifiFastUsed, overrun,
+              elapsedMs, m.timestamp);   // po posledním kroku vyhodnotí a zastaví se
+#endif
+    esp_sleep_enable_timer_wakeup((uint64_t)sleepMs * 1000ULL);
     esp_deep_sleep_start();
 }
 

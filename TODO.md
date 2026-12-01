@@ -4,8 +4,8 @@
 - [x] Refaktoring původního kódu (globální proměnné → lokální, čistší struktura)
 - [x] SHT40 pro teplotu + vlhkost (BME280 jen pro tlak)
 - [x] `analogReadMilliVolts()` pro přesnější napětí baterie
-- [x] Rychlé WiFi připojení bez blokujícího portálu při výpadku (timeout 10 s)
-- [x] NTP → RTC RAM timestamp (bez DS3231), odhad času z boot counteru
+- [x] WiFi připojení bez blokujícího portálu při výpadku (timeout 10 s)
+- [x] NTP → RTC RAM timestamp (bez DS3231) — původně odhad z boot counteru, nyní ze součtu délek cyklů
 - [x] Oprava timestamp=0 po prvním NTP syncu
 - [x] Dvouúrovňový RTC buffer (tier0 1min/70 slotů + tier1 10min/42 slotů, pokrytí ~7 h)
 - [x] NVS flash buffer (tier2 hodinové průměry, 150 slotů, pokrytí ~6 dní, přežije výpadek napájení)
@@ -24,21 +24,53 @@
 - [x] **HTTP_STALE_RESPONSE automatický skip** — při HTTP 400 s odpovědí obsahující řetězec z `config.h`
   se nejstarší záznam přeskočí (`sent++`) a retry proběhne ve stejném bootu; takhle se buffer postupně
   vyčistí bez zásahu uživatele (každý server zpracovává staré záznamy nezávisle)
+- [x] **Kalibrace `pcbTemp`** — `PCB_TEMP_OFFSET` v `config.h`, přičte se k `temperatureRead()`
+- [x] **Validace naměřených hodnot** — T mimo −60…85°C nebo RH > 105 % → uložit jako nedostupné
+
+---
+
+## Firmware — úspora energie (zimní provoz)
+
+### Hotovo
+- [x] **Úrovně napájení podle napětí baterie** — `POWER_LEVELS` (L0–L6): odesílání každé 1/2/5/7/10. měření,
+  pak perioda měření 5 a 15 min; EMA filtr + hystereze
+- [x] **Časová razítka ze součtu skutečných délek cyklů** — `msSinceNTP` + `lastCycleMs` místo
+  `bootCount × SLEEP_SEC` (nutné pro proměnnou periodu; opravuje i přetažený běh)
+- [x] **Časový rozpočet na síť** — `NET_BUDGET_SEC=45` (WiFi + NTP + POSTy), omezení TLS handshake
+  (výchozí 120 s); po vyčerpání neúspěch (`-3`), data zůstanou v bufferu
+- [x] **Jeden POST na server** — NVS + RTC chronologicky (`SEND_MAX_ROWS`)
+- [x] **Rychlé WiFi připojení** — kanál + BSSID v RTC, fallback na běžné připojení
+- [x] **NTP jen 1× za hodinu** — `NTP_SYNC_INTERVAL_SEC`, log driftu při syncu
+- [x] **LTR390 bez zbytečného čekání** — polling místo 600 + 500 ms delay; UV v noci přeskočeno
+- [x] **Kratší čekání na USB** — při USB končí dřív, `DEBUG_LEVEL 0` vypne Serial úplně
+- [x] **Automatické testy** — `TEST_UNIT` (jednotkové) + `TEST_SIM` (zrychlená simulace vybíjení baterie)
+
+### Prověřeno a zamítnuto
+- ~~HTTP místo HTTPS~~ — TMEP batch CSV endpoint vyžaduje HTTPS (HTTP vrací 400)
+- ~~Znovupoužití TLS spojení~~ — každý server je jiná subdoména
+
+### Zbývá
+- [ ] **Ověřit na hardwaru** — přeložit, spustit `TEST_UNIT` a `TEST_SIM`, porovnat UV v poledne s dřívějšími daty
+- [ ] **Doladit prahy `POWER_LEVELS`** podle reálných dat ze zimy (napětí při výpadcích / brownoutu)
+- [ ] **Doladit `NTP_SYNC_INTERVAL_SEC`** podle logovaného driftu
+- [ ] **Doladit `UV_SKIP_ALS_BELOW`** podle nočních hodnot ALS na S2
+- [ ] **Změřit proud ve spánku** — ověřit, že `PIN_I2C_PWR` v deep sleep drží LOW (příp. `gpio_hold_en`)
+- [ ] **Omezit konfigurační portál** — po resetu WiFi tlačítkem se otevírá na 180 s při každém odesílacím bootu
+- [ ] **Úroveň napájení na S3** — zvážit odesílání (Measurement má volný bajt `_pad`, S3 ale jen 3 sloupce)
+- [ ] **Snížení CPU frekvence při měření** — `setCpuFrequencyMhz(80)` před senzory
+- [ ] **Hardware** — tepelná izolace baterie (LiPol pod 0 °C ztrácí kapacitu a nemá se nabíjet),
+  sklon panelu 60–70° na jih, případně větší baterie (18650)
 
 ---
 
 ## Firmware — opravy chyb
 - [x] **HTTP timeout** — `http.setTimeout(HTTP_TIMEOUT_SEC * 1000)` před POST; hodnota konfigurovatelná
   v `config.h` jako `HTTP_TIMEOUT_SEC` (výchozí 8 s)
-
----
-
-## Firmware — vylepšení
-
-- [ ] **Adaptivní sleep podle napětí baterie** — nízká baterie → delší spánek (méně WiFi pokusů)
-- [ ] **Snížení CPU frekvence při měření** — `setCpuFrequencyMhz(80)` před senzory, úspora energie
-- [x] **Kalibrace `pcbTemp`** — `PCB_TEMP_OFFSET` v `config.h`, přičte se k `temperatureRead()`
-- [x] **Validace naměřených hodnot** — T mimo −60…85°C nebo RH > 105 % → uložit jako nedostupné
+- [x] **Ztráta NVS dat při částečném selhání** — RTC POST mohl projít po selhání NVS POSTu a server pak
+  starší NVS data odmítl jako „older than…“; vyřešeno jedním POSTem na server
+- [ ] **BME280 forced mode** — `delay(10)` může být kratší než měření (X4 ~13 ms) → zvážit `takeForcedMeasurement()`
+- [ ] **Falešné varování při chybějícím SHT40** — validace vypíše „Teplota mimo rozsah (-100.0°C)“
+  (data se uloží správně, jen zavádějící hláška)
 
 ---
 
@@ -154,14 +186,17 @@ Firmware bez `secrets.h` — binárka neobsahuje žádné privátní údaje, vš
 Stanice je namontovaná venku bez přístupu k tlačítku ani USB.
 Klasická OTA (Arduino OTA / `httpUpdate`) vyžaduje aby zařízení zůstalo bdělé — ale při deep sleep cyklech se budí jen na ~5–10 s.
 
-### Možné přístupy
+### Hotovo (neověřeno na hardwaru)
 
-- [ ] **"OTA flag" na serveru** — každý boot zařízení zkontroluje URL (např. GitHub raw nebo vlastní endpoint),
-  pokud soubor obsahuje `OTA=1`, zůstane bdělé a stáhne firmware přes `httpUpdate`
-  - výhoda: nepotřebuje tlačítko, funguje přes existující WiFi
-  - nevýhoda: každý boot = 1 HTTP request navíc (~100 ms, malá spotřeba)
-- [ ] **Prodloužení bdělosti při detekci OTA** — po detekci příznaku přeskočit spánek a spustit OTA server
-  - zařízení se stane dočasně dostupné přes WiFi pro Arduino OTA tool nebo webový upload
+- [x] **Pull OTA z URL** — `OTA_URL` v `secrets.h`; v odesílacím bootu 1× za `OTA_CHECK_INTERVAL_SEC` (30 min)
+  jeden GET, porovnání ETag / Last-Modified / velikosti s NVS klíčem `otatag`; při změně stažení `.bin`
+  přes `Update` a restart. Jen při `batFilt ≥ OTA_MIN_BAT_V`, stahování max `OTA_TIMEOUT_SEC`.
+  `OTA_CHECK_EVERY_BOOT` = vývojový režim (kontrola + WiFi každý boot). `FW_BUILD` v záhlaví logu.
+
+### Zbývá
+
+- [ ] Ověřit na hardwaru: partition scheme se 2 OTA oddíly, velikost `.bin`, hosting (Content-Length, stabilní ETag)
+- [ ] Rollback — při pádu nového FW se nevrací na předchozí (bootloader Arduino core rollback nepodporuje)
+- [ ] První kontrola po USB nahrání jen uloží tag — `.bin` nahraný na server dřív, než ho zařízení poprvé uvidí,
+  se nenainstaluje (až další změna souboru)
 - [ ] **Zvážit OTA přes indoor gateway** (až bude ESP-NOW architektura) — gateway má stálé napájení
-
-> *Dokud není vyřešen způsob triggeru bez fyzického přístupu, OTA není bezpečně implementovatelná.*

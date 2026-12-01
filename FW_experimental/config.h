@@ -29,11 +29,65 @@
 #define BTN_CONFIRM_MS 5000  // ms: délka potvrzovacího blikání před provedením akce
 
 // ── Konfigurace chování ───────────────────────────────────────────────────────
-#define SLEEP_SEC        60   // cílová perioda měření v sekundách (včetně doby běhu)
-#define SLEEP_MIN_SEC    30   // minimální spánek při překročení SLEEP_SEC (sekundy)
+#define SLEEP_SEC        60   // výchozí perioda měření v sekundách (včetně doby běhu); při nízké
+                              // baterii se použije perioda z POWER_LEVELS níže
+#define SLEEP_MIN_SEC    30   // minimální spánek při překročení periody měření (sekundy)
 #define BOOT_OVERHEAD_MS 60   // boot čas před millis() (ROM bootloader z deep sleep) — kompenzace driftu
 #define WIFI_TIMEOUT_SEC 10   // max. čekání na WiFi připojení (sekundy)
-#define HTTP_TIMEOUT_SEC  8   // max. čekání na odpověď HTTP serveru (sekundy)
+#define WIFI_FAST_TIMEOUT_MS 4000  // rychlé připojení (uložený kanál + BSSID); po selhání → běžné připojení
+#define NTP_SYNC_INTERVAL_SEC 3600 // NTP sync jen jednou za tuto dobu (mezi tím odhad ze součtu délek cyklů);
+                                   // drift se vypíše při každém syncu (debug 1) — podle něj lze interval upravit
+#define HTTP_TIMEOUT_SEC  8   // max. čekání na jednu fázi HTTP (TCP connect / TLS handshake / odpověď)
+#define NET_BUDGET_SEC   45   // celkový časový rozpočet na síť v jednom bootu (WiFi + NTP + všechny POSTy);
+                              // po vyčerpání se odesílání ukončí jako neúspěšné, data zůstanou v bufferu
+#define NET_MIN_POST_MS 3000  // nezačínat nový POST, pokud z rozpočtu zbývá méně (ms)
+
+// ── Úrovně napájení podle napětí baterie ──────────────────────────────────────
+// Při poklesu napětí se prodlužuje interval odesílání (WiFi = největší spotřeba),
+// při dalším poklesu i perioda měření. Napětí se měří při startu (WiFi vypnutá),
+// vyhlazuje se EMA filtrem a přechody mají hysterezi (návrat o úroveň výš až při
+// napětí > práh + BAT_HYST_V).
+//
+//   vBelow    = úroveň platí, když filtrované napětí klesne pod tento práh (V)
+//   periodSec = perioda měření (s)
+//   sendEvery = odeslat každé N-té měření (mezi tím jen uložit do bufferu)
+//
+// Pozn.: tier0 kompakce (10→1) počítá záznamy, ne minuty — při delší periodě měření
+// tier1 záznam pokrývá delší úsek. Kompakce nastává jen u neodeslaných dat.
+struct PowerLevel {
+    float    vBelow;
+    uint16_t periodSec;
+    uint8_t  sendEvery;
+};
+static const PowerLevel POWER_LEVELS[] = {
+    // vBelow  perioda  odeslat    → interval odesílání
+    {  99.0f, SLEEP_SEC,  1 },   // L0  ≥ 3.90 V : měření 1 min,  odeslání 1 min
+    {   3.90f, SLEEP_SEC,  2 },  // L1  < 3.90 V : měření 1 min,  odeslání 2 min
+    {   3.80f, SLEEP_SEC,  5 },  // L2  < 3.80 V : měření 1 min,  odeslání 5 min
+    {   3.75f, SLEEP_SEC,  7 },  // L3  < 3.75 V : měření 1 min,  odeslání 7 min
+    {   3.70f, SLEEP_SEC, 10 },  // L4  < 3.70 V : měření 1 min,  odeslání 10 min
+    {   3.60f,   300,     2 },   // L5  < 3.60 V : měření 5 min,  odeslání 10 min
+    {   3.50f,   900,     1 },   // L6  < 3.50 V : měření 15 min, odeslání 15 min
+};
+#define POWER_LEVEL_COUNT  (sizeof(POWER_LEVELS) / sizeof(POWER_LEVELS[0]))
+#define BAT_HYST_V         0.05f  // hystereze návratu na vyšší úroveň (V)
+#define BAT_FILTER_ALPHA   0.3f   // EMA filtr napětí (1.0 = bez filtru)
+#define BAT_VALID_MIN      2.5f   // napětí pod touto hodnotou = chybné měření → úroveň se nemění
+#define PLOSS_MIN_BAT_V    2.80f  // výpadek napájení se nezapočítá do powerLossCnt, pokud je napětí
+                                  // při startu pod touto hodnotou (restart při vybité baterii / brownout)
+
+// ── OTA — aktualizace firmwaru z internetu ────────────────────────────────────
+// URL souboru .bin je v secrets.h (#define OTA_URL). Bez OTA_URL je OTA vypnuté.
+// .bin vytvoří Arduino IDE: Sketch → Export Compiled Binary (FW_experimental.ino.bin).
+// Nový firmware se pozná podle hlavičky ETag / Last-Modified (při jejich absenci podle velikosti)
+// — stačí na URL nahrát nový soubor. Kontrola jen v odesílacím bootu (WiFi už je připojená).
+// Partition scheme musí mít 2 OTA oddíly (výchozí „Default 4MB with spiffs“ je má).
+#define OTA_ENABLE                    // zakomentovat = OTA úplně vypnuto
+#define OTA_CHECK_INTERVAL_SEC 1800   // kontrola nového firmwaru 1× za 30 min
+//#define OTA_CHECK_EVERY_BOOT        // VÝVOJ: kontrola při každém bootu (vynutí i připojení WiFi)
+#define OTA_MIN_BAT_V        3.70f    // pod tímto (filtrovaným) napětím se OTA neprovádí
+#define OTA_TIMEOUT_SEC        90     // max. doba stahování firmwaru
+#define FW_BUILD  __DATE__ " " __TIME__   // datum sestavení — vypíše se v záhlaví (ověření po OTA)
 
 // ── RTC RAM buffer (přežije deep sleep, NE výpadek napájení) ─────────────────
 //
@@ -75,15 +129,27 @@
 // Nastav na "" pro vypnutí automatického přeskakování.
 #define HTTP_STALE_RESPONSE "older than last known value"
 
+// NVS (hodinové) + RTC data se posílají jedním POSTem na server, chronologicky.
+// Při delší frontě se rozdělí na více POSTů po max. SEND_MAX_ROWS řádcích
+// (150 = dosavadní maximum jednoho POSTu z NVS fronty; limit TMEP není znám).
+#define SEND_MAX_ROWS   150
+
 // ── Kalibrace senzorů ─────────────────────────────────────────────────────────
 // Interní teplotní senzor ESP32 má ±3–5°C odchylku. Změř rozdíl vůči referenci
 // a nastav offset (přičte se k surové hodnotě). Kladný = senzor podhodnocuje.
 #define PCB_TEMP_OFFSET   0.0f   // °C offset interního teplotního senzoru ESP32
 
+// ── LTR390 ────────────────────────────────────────────────────────────────────
+#define LTR_DATA_TIMEOUT_MS 300   // max. čekání na jedno měření (18bit = 100 ms integrace)
+#define UV_SKIP_ALS_BELOW  10.0f  // ALS pod touto hodnotou = noc → UV se neměří, uloží se 0
+                                  // (0 = vypnuto, UV se měří vždy)
+
 // ── Debug ─────────────────────────────────────────────────────────────────────
 // 0 = ticho (produkce bez USB) | 1 = chyby + souhrn | 2 = normální | 3 = verbose (CSV)
 // Pokud USB CDC není připojeno, debug level se automaticky nastaví na 0.
+// DEBUG_LEVEL 0 navíc úplně vypne Serial a čekání na USB (úspora ~100 ms každý boot) — pro venkovní provoz.
 #define DEBUG_LEVEL       3
+#define USB_CDC_WAIT_MS 100   // max. čekání na USB CDC (při připojeném USB skončí dřív)
 
 // ── Časová zóna (POSIX TZ string) ────────────────────────────────────────────
 // CET-1CEST = střední Evropa: zimní čas UTC+1, letní čas UTC+2

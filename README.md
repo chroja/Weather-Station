@@ -59,7 +59,9 @@ TMEP.cz je to nejlepší místo, které jsem našel. Díky!
 Weather-Station/
 ├── FW_experimental/      ← aktivní firmware (vyvíjet zde)
 │   ├── FW_experimental.ino
-│   ├── config.h          ← konfigurace (perioda, buffer, debug level)
+│   ├── config.h          ← konfigurace (perioda, úrovně napájení, buffer, debug level)
+│   ├── pinout.h          ← piny podle verze desky
+│   ├── test.h            ← jednotkové testy a simulace (TEST_UNIT, TEST_SIM, …)
 │   ├── secrets.h         ← URL serverů (gitignore, spravuje uživatel)
 │   ├── secrets.h.example ← šablona pro secrets.h
 │   └── README.md         ← detailní dokumentace firmwaru
@@ -72,10 +74,17 @@ Weather-Station/
 
 - **Dvouúrovňový offline buffer** — RTC RAM (~7 h) + NVS flash (~6 dní);
   data přežijí výpadek WiFi i výpadek napájení v různé granularitě
-- **Batch HTTPS POST** na TMEP.cz — tři servery, per-server tracking bez duplicit
-- **Adaptivní timestampy** — NTP sync + odhad z boot counteru, bez externího RTC
+- **Batch HTTPS POST** na TMEP.cz — tři servery, jeden POST na server (NVS + RTC data
+  chronologicky), per-server tracking bez duplicit
+- **Úrovně napájení podle baterie** — při poklesu napětí se odesílá jen každé 2./5./7./10. měření,
+  v extrému měření i odeslání jen 1× za 15 min; časový rozpočet 45 s na síť v jednom bootu
+- **Úspory energie** — rychlé WiFi připojení (uložený kanál + BSSID), NTP jen 1× za hodinu,
+  LTR390 bez zbytečného čekání a bez UV měření v noci
+- **OTA aktualizace** — stanice si 1× za 30 min zkontroluje URL a nový `.bin` sama nainstaluje
+- **Adaptivní timestampy** — NTP sync + součet skutečných délek cyklů, bez externího RTC
 - **Měření PCB teploty** — interní teplotní senzor ESP32 čipu
 - **Deep sleep** — typická průměrná spotřeba ~0.3–0.5 mA (60s cyklus)
+- **Automatické testy** — jednotkové testy logiky a zrychlená simulace vybíjení baterie
 - **Debug levely 0–3**, automatická detekce USB připojení
 
 ## Rychlý start
