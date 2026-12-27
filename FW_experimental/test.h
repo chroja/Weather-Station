@@ -12,7 +12,7 @@ void sendTest() {
     WiFiClientSecure client;
     client.setInsecure();
     HTTPClient http;
-    http.begin(client, serverName1);
+    http.begin(client, serverUrl(1));
     http.addHeader("Content-Type", "text/csv");
     String csv = "2026-03-01 16:30:00;23.17;54.43;1004.07;4.084;-44";
     int code = http.POST(csv);

@@ -201,7 +201,7 @@ Testovací přepínače jsou v `test.h` (odkomentuj tam):
 
 | Přepínač | Zapnutý | Vypnutý |
 |---|---|---|
-| `TEST_MODE` | Použijí se testovací URL ze `secrets.h` | Použijí se produkční URL |
+| `TEST_MODE` | Vždy testovací URL ze `secrets.h` | Produkční URL; na v4.1+ lze přepnout tlačítkem ([sekce 14](#testovací-režim)) |
 | `TEST_SEND` | Odešle jen jeden pevný CSV řádek (diagnostika spojení) | Normální provoz |
 | `TEST_ADJSENT` | Spustí 4 unit testy opravy adjSent a vypíše PASS/FAIL na Serial | Normální provoz |
 | `TEST_RUNDURATION` | Spustí unit testy nelineárního encodingu `runDuration` a vypíše PASS/FAIL na Serial | Normální provoz |
@@ -224,7 +224,8 @@ Testovací přepínače jsou v `test.h` (odkomentuj tam):
 | `HTTP_STALE_RESPONSE` | `"older than last known value"` | beze změny | Řetězec hledaný v HTTP 400 odpovědi; shoda = přeskočit nejstarší záznam a okamžitě retryovat; `""` = vypnuto |
 | `PCB_TEMP_OFFSET` | `0.0` | dle kalibrace | Offset interního teplotního senzoru ESP32 v °C (přičte se k surové hodnotě); viz sekce 8 |
 | `BOARD_VERSION` | `41` | dle desky | Verze desky × 10 (`35` = v3.5/v3.6, `41` = v4.1+); při ≥ 41 se automaticky aktivují `HAS_BUTTON` a `HAS_NEOPIXEL` |
-| `BTN_MS_ZONE1..5` | 2000/4000/6000/8000/10000 | beze změny | Hranice zón tlačítka v ms (zelená/modrá/cyan/bílá/červená/zelená); jen při `BOARD_VERSION >= 41` |
+| `BTN_ZONE_STEP_MS` | `1500` | beze změny | Délka jedné zóny tlačítka v ms; jen při `BOARD_VERSION >= 41` |
+| `BTN_ALT_MS` | `250` | beze změny | Rychlost střídání barev u dvoubarevných zón (ms) |
 | `BTN_CONFIRM_MS` | `5000` | beze změny | Délka potvrzovacího blikání před provedením akce (ms); jen při `BOARD_VERSION >= 41` |
 
 > **SLEEP_SEC = 15** je jen pro testování — baterie by nevydržela. Pro venkovní provoz nastav **60** (1 měření/min).
@@ -386,7 +387,7 @@ Pokud chceš smazat uloženou WiFi síť (např. při přesunu na jiné místo):
 
 **Na v4.1+ použij boot tlačítko** (bez nutnosti přenahrávat firmware):
 1. Restartuj desku a drž tlačítko IO5
-2. Podrž do **modré zóny** (2–4 s)
+2. Podrž do **modré zóny** (3–4,5 s)
 3. Uvolni → potvrď blikáním (nebo zruš opětovným stiskem)
 4. Deska se restartuje a spustí konfigurační portál `LaskaKitMeteo`
 
@@ -585,9 +586,9 @@ wakeup
    ├─ [checkBootButton()]  ← jen při HAS_BUTTON + HAS_NEOPIXEL
    │   ├─ VSENSOR ON, IO5 HIGH → přeskoč (VSENSOR zůstane pro senzory)
    │   ├─ IO5 LOW → zobraz zónu barvou LED, čekej na uvolnění
-   │   │   zelená(0–2s) / modrá(2–4s) / cyan(4–6s) / bílá(6–8s) / červená(8–10s) / zelená(10s+)
-   │   ├─ zóna 0 nebo 5 (zelená) → bez akce
-   │   └─ zóna 1–4 → potvrzovací blikání 5s; stisk = zrušení, timeout = akce + restart
+   │   │   barvy a časy zón viz sekce 14 (krok BTN_ZONE_STEP_MS)
+   │   ├─ zóna 0 nebo 11 (zelená), 6–10 (rezerva) → bez akce
+   │   └─ zóna 1–5 → potvrzovací blikání 5s; stisk = zrušení, timeout = akce + restart
    ├─ I2C power ON, Wire.begin
    ├─ Detekce výpadku napájení (rtcMagic)
    │   └─ výpadek: reset RTC proměnných, načti nvsCount z NVS
@@ -658,6 +659,7 @@ Hodinové průměry (tier2) jsou uloženy v `Preferences` namespace `"meteo"`:
 klíč "cnt"   → uint8_t  — počet uložených záznamů
 klíč "buf"   → bytes    — nvsCount × sizeof(Measurement)
 klíč "ploss" → uint8_t  — počítadlo výpadků napájení (persistentní)
+klíč "testmode" → bool  — testovací režim zapnutý tlačítkem (persistentní)
 ```
 
 Data se načítají **lazy** — jen při `flashAppend()` nebo `sendNvsBuffered()`.
@@ -695,21 +697,53 @@ firmware automaticky aktivuje tlačítko (IO5) a LED (IO9). Při bootu stiskni t
 
 | Délka stisku | Barva LED | Akce po uvolnění |
 |---|---|---|
-| 0–2 s | zelená | normální boot — žádná akce |
-| 2–4 s | modrá | reset WiFi přihlašovacích údajů (spustí konfigurační portál) |
-| 4–6 s | cyan | smazání RTC + NVS bufferů |
-| 6–8 s | bílá | factory reset bez WiFi — buffery + reset bootCount + NTP |
-| 8–10 s | červená | factory reset úplný — buffery + bootCount + NTP + WiFi přihlašovací údaje |
-| 10+ s | zelená | přestřelil jsi — žádná akce |
+| 0–1,5 s | zelená | normální boot — žádná akce |
+| 1,5–3 s | růžová | zapnutí / vypnutí testovacího režimu |
+| 3–4,5 s | modrá | reset WiFi přihlašovacích údajů (spustí konfigurační portál) |
+| 4,5–6 s | cyan | smazání RTC + NVS bufferů |
+| 6–7,5 s | bílá | factory reset bez WiFi — buffery + reset bootCount + NTP (testovací režim zůstane, jak byl) |
+| 7,5–9 s | červená | factory reset úplný — buffery + bootCount + NTP + WiFi přihlašovací údaje + vypnutí testovacího režimu |
+| 9–10,5 s | modrá + červená | rezerva — zatím bez funkce |
+| 10,5–12 s | zelená + bílá | rezerva — zatím bez funkce |
+| 12–13,5 s | růžová + cyan | rezerva — zatím bez funkce |
+| 13,5–15 s | červená + bílá | rezerva — zatím bez funkce |
+| 15–16,5 s | modrá + zelená | rezerva — zatím bez funkce |
+| 16,5+ s | zelená | přestřelil jsi — žádná akce |
 
-> Barvy jsou voleny pro dobrou rozlišitelnost na SMD LED. Žlutá a oranžová jsou na SK6812 špatně rozlišitelné, proto se nepoužívají.
+> Barvy jsou voleny pro dobrou rozlišitelnost na SMD LED. Žlutá a oranžová jsou na SK6812 špatně rozlišitelné, proto se nepoužívají. Zóny 6–10 místo toho střídají dvě barvy.
+>
+> Rezervní zóny po potvrzení nic nemění ani nemažou, deska jen pokračuje v normálním bootu.
 
 ### Potvrzovací fáze
 
 Po uvolnění v akční zóně LED **5 sekund bliká** (250 ms střídání). Tato fáze slouží jako pojistka:
 
-- **Nestiskneš nic** → po 5 sekundách se akce provede a ESP restartuje.
+- **Nestiskneš nic** → po 5 sekundách se akce provede a ESP restartuje (rezervní zóny nic neprovedou).
 - **Stiskneš tlačítko** (kdykoli během blikání) → akce se **zruší**, boot pokračuje normálně.
+
+### Testovací režim
+
+Růžová zóna přepíná odesílání mezi ostrými a testovacími URL ze `secrets.h`. Po potvrzení LED
+2 s svítí: **růžová** = testovací režim zapnut, **zelená** = vypnut (ostrá data).
+
+- Nastavení je v NVS — přežije restart i odpojení baterie. Vypne se stejnou zónou nebo úplným factory resetem (červená). Factory reset bez WiFi (bílá) režim nemění.
+- Neodeslané hodinové průměry ostrých dat v NVS počkají a odešlou se po návratu do ostrého režimu.
+- Při testování se do NVS nic neukládá — při výpadku WiFi delším než ~7 h se nejstarší testovací data zahodí.
+- Přepnutí restartuje desku, takže se ztratí neodeslaná data v RTC RAM (stejně jako u ostatních akcí).
+
+Co udělají ostatní akce s testovacím režimem a s neodeslanými daty v NVS:
+
+| Akce | Testovací režim | Neodeslaná data v NVS |
+|---|---|---|
+| obyčejný restart, odpojení baterie | beze změny | zůstanou |
+| modrá — reset WiFi | beze změny | zůstanou |
+| cyan — smazání bufferů | beze změny | **smažou se** |
+| bílá — factory reset bez WiFi | beze změny | **smažou se** |
+| červená — factory reset úplný | **vypne se** | **smažou se** |
+
+> **Pozor:** Cyan, bílá a červená mažou všechna neodeslaná data. V testovacím režimu tak smažou i ostrá data,
+> která v NVS čekají na návrat do ostrého režimu. Chceš-li o ně nepřijít, nejdřív testovací režim vypni
+> a nech stanici data odeslat.
 
 ### Použití
 
@@ -718,7 +752,7 @@ Po uvolnění v akční zóně LED **5 sekund bliká** (250 ms střídání). Ta
 2. Stiskni RESET nebo odpoj a připoj napájení
 3. Podržuj tlačítko IO5 — LED změní barvu podle délky stisku
 4. V požadované zóně tlačítko uvolni
-5. Sleduj blikání (3 s) — chceš-li zrušit, stiskni znovu
+5. Sleduj blikání (5 s) — chceš-li zrušit, stiskni znovu
 6. Po provedení akce se ESP automaticky restartuje
 ```
 

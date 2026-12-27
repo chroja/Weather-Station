@@ -2,7 +2,29 @@
 // ── TMEP.cz server URLs ───────────────────────────────────────────────────────
 // URL jsou uloženy v secrets.h (není v gitu).
 // Zkopíruj secrets.h.example → secrets.h a vyplň své domény z tmep.cz.
-#include "secrets.h"
+//
+// Soubor se vkládá dvakrát, aby firmware znal ostré i testovací URL zároveň a mohl
+// mezi nimi přepínat za běhu (tlačítko, růžová zóna). secrets.h se nemění;
+// nesmí ale obsahovat #pragma once.
+#pragma push_macro("TEST_MODE")
+#undef  TEST_MODE
+#define serverName1 prodServer1
+#define serverName2 prodServer2
+#define serverName3 prodServer3
+#include "secrets.h"          // blok #else → ostré URL
+#undef  serverName1
+#undef  serverName2
+#undef  serverName3
+#define TEST_MODE
+#define serverName1 testServer1
+#define serverName2 testServer2
+#define serverName3 testServer3
+#include "secrets.h"          // blok #ifdef TEST_MODE → testovací URL
+#undef  serverName1
+#undef  serverName2
+#undef  serverName3
+#undef  TEST_MODE
+#pragma pop_macro("TEST_MODE")
 
 // ── Hardware verze ────────────────────────────────────────────────────────────
 // Nastav číslo své desky (verze × 10, tedy v3.5 = 35, v4.1 = 41).
@@ -14,18 +36,23 @@
 #define HAS_NEOPIXEL  // SK6812 RGB LED na IO9 (napájení přes VSENSOR / PIN_I2C_PWR)
 #endif
 
-// Časování zón tlačítka (ms od stisku; platné pouze s HAS_BUTTON + HAS_NEOPIXEL)
-//   0–ZONE1: zelená  — normální boot (žádná akce)
-//   ZONE1–ZONE2: modrá — reset WiFi přihlašovacích údajů
-//   ZONE2–ZONE3: cyan  — smaž RTC + NVS buffery
-//   ZONE3–ZONE4: bílá  — factory reset bez WiFi (buffery + bootCount reset)
-//   ZONE4–ZONE5: červená — factory reset úplný (buffery + bootCount + WiFi)
-//   ZONE5+: zelená — přestřelil jsi (žádná akce)
-#define BTN_MS_ZONE1  2000   // ms: začátek modré zóny (reset WiFi)
-#define BTN_MS_ZONE2  4000   // ms: začátek cyan zóny (smaž buffery)
-#define BTN_MS_ZONE3  6000   // ms: začátek bílé zóny (factory bez WiFi)
-#define BTN_MS_ZONE4  8000   // ms: začátek červené zóny (factory úplný)
-#define BTN_MS_ZONE5 10000   // ms: začátek zelené zóny (přestřeleno — bez akce)
+// Zóny tlačítka (platné pouze s HAS_BUTTON + HAS_NEOPIXEL)
+// Každá zóna trvá BTN_ZONE_STEP_MS; zóna N začíná po N × BTN_ZONE_STEP_MS od stisku.
+//    0: zelená           — normální boot (žádná akce)
+//    1: růžová           — přepnout testovací režim (testovací URL) zapnuto/vypnuto
+//    2: modrá            — reset WiFi přihlašovacích údajů
+//    3: cyan             — smaž RTC + NVS buffery
+//    4: bílá             — factory reset bez WiFi (buffery + bootCount reset)
+//    5: červená          — factory reset úplný (buffery + bootCount + WiFi)
+//    6: modrá + červená  — rezerva (bez funkce)
+//    7: zelená + bílá    — rezerva (bez funkce)
+//    8: růžová + cyan    — rezerva (bez funkce)
+//    9: červená + bílá   — rezerva (bez funkce)
+//   10: modrá + zelená   — rezerva (bez funkce)
+//   11: zelená           — přestřelil jsi (žádná akce)
+#define BTN_ZONE_COUNT   10  // počet zón s nastavením (barvy: ZONE_COLORS v .ino)
+#define BTN_ZONE_STEP_MS 1500  // ms: délka jedné zóny
+#define BTN_ALT_MS       250   // ms: rychlost střídání barev u dvoubarevných zón
 #define BTN_CONFIRM_MS 5000  // ms: délka potvrzovacího blikání před provedením akce
 
 // ── Konfigurace chování ───────────────────────────────────────────────────────

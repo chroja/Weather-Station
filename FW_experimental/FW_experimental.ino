@@ -16,7 +16,7 @@
  */
 
 // testovací provoz
-//#define TEST_MODE           // zapne testovací URL
+//#define TEST_MODE           // natrvalo zapne testovací URL (za běhu: tlačítko, růžová zóna)
 //#define CLEAR_BUFFERS     // jednorázové vymazání všech bufferů (RTC + NVS); po nahrání zakomentuj
 
 // Interní kód: HTTP 400 + staré datum → přeskočit nejstarší záznam (viz HTTP_STALE_RESPONSE)
@@ -41,7 +41,7 @@
 // hardwarové konstanty
 #define BME280_ADDR  0x77
 #define ADC_TO_BATV  1.7857f   // kalibrováno: 2240 mV ADC = 4.0 V
-#define RTC_MAGIC    0x4D455447UL  // "METG" — detekce výpadku napájení (zvýšit při změně struktury)
+#define RTC_MAGIC    0x4D455448UL  // "METH" — detekce výpadku napájení (zvýšit při změně struktury)
 
 // sizeof = 40 B (4+1+1+1+1 + 8×4)
 struct Measurement {
@@ -79,6 +79,8 @@ RTC_DATA_ATTR uint8_t     nvsCount       = 0;      // cache počtu záznamů v N
 // Diagnostika
 RTC_DATA_ATTR uint8_t     lastRunDuration = 0;  // délka předchozího cyklu v 0.1 s (uložena před spánkem)
 RTC_DATA_ATTR uint8_t     powerLossCnt    = 0;  // počet výpadků napájení (načten z NVS při powerLoss)
+// Testovací režim (tlačítko, růžová zóna) — trvale uložen v NVS ("testmode"), načten při powerLoss
+RTC_DATA_ATTR bool        testMode        = false;
 // Per-server statistiky selhání
 RTC_DATA_ATTR uint8_t     s1Fail         = 0;
 RTC_DATA_ATTR uint8_t     s2Fail         = 0;
@@ -103,6 +105,27 @@ static uint8_t debugLevel = 0;
 #define DLOG(lvl, ...)  do { if (debugLevel >= (lvl)) Serial.printf(__VA_ARGS__); } while(0)
 #define DLOGLN(lvl, s)  do { if (debugLevel >= (lvl)) Serial.println(s); } while(0)
 #define DPRINT(lvl, s)  do { if (debugLevel >= (lvl)) Serial.print(s); } while(0)
+
+// ----------------------------------------
+// Testovací režim — výběr URL
+
+// true = data jdou na testovací servery (přepínač TEST_MODE nebo tlačítko)
+bool useTestServers() {
+#ifdef TEST_MODE
+    return true;
+#else
+    return testMode;
+#endif
+}
+
+const char* serverUrl(uint8_t srv) {
+    bool t = useTestServers();
+    switch (srv) {
+        case 1:  return t ? testServer1 : prodServer1;
+        case 2:  return t ? testServer2 : prodServer2;
+        default: return t ? testServer3 : prodServer3;
+    }
+}
 
 #include "test.h"
 
@@ -319,6 +342,12 @@ void flashAppend() {
     if (s1Sent >= 6) s1Sent -= 6; else s1Sent = 0;
     if (s2Sent >= 6) s2Sent -= 6; else s2Sent = 0;
     if (s3Sent >= 6) s3Sent -= 6; else s3Sent = 0;
+
+    // V testovacím režimu se do NVS nezapisuje — zůstávají tam neodeslaná ostrá data
+    if (testMode) {
+        DLOGLN(1, "  [NVS] Testovací režim — hodinový průměr zahozen");
+        return;
+    }
 
     // ---- NVS část zůstává stejná ----
     nvsEnsureLoaded();
@@ -540,6 +569,7 @@ void printQueueSummary(const Measurement* buf, uint8_t from, uint8_t total) {
 
 // Odešle NVS flash buffer (hodinové průměry) — nejdřív, před RTC daty
 void sendNvsBuffered(int rssi) {
+    if (testMode) return;  // v NVS jsou ostrá data → počkají na návrat do ostrého režimu
     if (nvsCount == 0) return;
     uint8_t minSent = min({nvs1Sent, nvs2Sent, nvs3Sent});
     if (minSent >= nvsCount) return;
@@ -566,9 +596,9 @@ void sendNvsBuffered(int rssi) {
         DLOG(2, "  [%s] vše odesláno\n", label);
     };
 
-    sendNvsServer(1, "NVS/S1 T+RH+P",      serverName1, nvs1Sent, s1Fail, s1LastCode);
-    sendNvsServer(2, "NVS/S2 ALS+UV+AH",  serverName2, nvs2Sent, s2Fail, s2LastCode);
-    sendNvsServer(3, "NVS/S3 diagnostika", serverName3, nvs3Sent, s3Fail, s3LastCode);
+    sendNvsServer(1, "NVS/S1 T+RH+P",      serverUrl(1), nvs1Sent, s1Fail, s1LastCode);
+    sendNvsServer(2, "NVS/S2 ALS+UV+AH",  serverUrl(2), nvs2Sent, s2Fail, s2LastCode);
+    sendNvsServer(3, "NVS/S3 diagnostika", serverUrl(3), nvs3Sent, s3Fail, s3LastCode);
 
     // Compact — smazat záznamy přijaté všemi třemi servery
     uint8_t compact = min({nvs1Sent, nvs2Sent, nvs3Sent});
@@ -613,9 +643,9 @@ void sendAllBuffered(int rssi) {
         DLOG(2, "  [%s] vše odesláno\n", label);
     };
 
-    sendServer(1, "RTC/S1 T+RH+P",      serverName1, s1Sent, s1Fail, s1LastCode);
-    sendServer(2, "RTC/S2 ALS+UV+AH",  serverName2, s2Sent, s2Fail, s2LastCode);
-    sendServer(3, "RTC/S3 diagnostika", serverName3, s3Sent, s3Fail, s3LastCode);
+    sendServer(1, "RTC/S1 T+RH+P",      serverUrl(1), s1Sent, s1Fail, s1LastCode);
+    sendServer(2, "RTC/S2 ALS+UV+AH",  serverUrl(2), s2Sent, s2Fail, s2LastCode);
+    sendServer(3, "RTC/S3 diagnostika", serverUrl(3), s3Sent, s3Fail, s3LastCode);
 
     if (s1Fail > 0 || s2Fail > 0 || s3Fail > 0)
         DLOG(1, "  Selhání: S1=%u×(%d) S2=%u×(%d) S3=%u×(%d)\n",
@@ -652,20 +682,32 @@ void clearAllBuffers() {
 
 static Adafruit_NeoPixel btnLed(1, PIN_LED, NEO_GRB + NEO_KHZ800);
 
-// R,G,B pro každou zónu (SK6812 RGB)
-static const uint8_t ZONE_COLORS[6][3] = {
-    { 0, 50,  0},  // 0: zelená  — normální boot   (0–ZONE1)
-    { 0,  0, 50},  // 1: modrá   — reset WiFi      (ZONE1–ZONE2)
-    { 0, 30, 30},  // 2: cyan    — smaž buffery    (ZONE2–ZONE3)
-    {50, 50, 50},  // 3: bílá    — factory bez WiFi (ZONE3–ZONE4)
-    {50,  0,  0},  // 4: červená — factory úplný   (ZONE4–ZONE5)
-    { 0, 50,  0},  // 5: zelená  — přestřeleno     (ZONE5+)
+// Barvy zón (SK6812 RGB): dvě stejné = svítí stále, různé = střídají se po BTN_ALT_MS
+#define C_GREEN  { 0, 50,  0}
+#define C_BLUE   { 0,  0, 50}
+#define C_CYAN   { 0, 30, 30}
+#define C_WHITE  {50, 50, 50}
+#define C_RED    {50,  0,  0}
+#define C_PINK   {50,  0, 50}
+static const uint8_t ZONE_COLORS[BTN_ZONE_COUNT + 2][2][3] = {
+    {C_GREEN, C_GREEN},  //  0: normální boot
+    {C_PINK,  C_PINK },  //  1: testovací režim
+    {C_BLUE,  C_BLUE },  //  2: reset WiFi
+    {C_CYAN,  C_CYAN },  //  3: smaž buffery
+    {C_WHITE, C_WHITE},  //  4: factory bez WiFi
+    {C_RED,   C_RED  },  //  5: factory úplný
+    {C_BLUE,  C_RED  },  //  6: rezerva
+    {C_GREEN, C_WHITE},  //  7: rezerva
+    {C_PINK,  C_CYAN },  //  8: rezerva
+    {C_RED,   C_WHITE},  //  9: rezerva
+    {C_BLUE,  C_GREEN},  // 10: rezerva
+    {C_GREEN, C_GREEN},  // 11: přestřeleno
 };
 
-static void btnLedSet(uint8_t zone) {
-    btnLed.setPixelColor(0, btnLed.Color(
-        ZONE_COLORS[zone][0], ZONE_COLORS[zone][1],
-        ZONE_COLORS[zone][2]));
+// phase 0/1 = první/druhá barva zóny
+static void btnLedSet(uint8_t zone, uint8_t phase) {
+    const uint8_t* c = ZONE_COLORS[zone][phase & 1];
+    btnLed.setPixelColor(0, btnLed.Color(c[0], c[1], c[2]));
     btnLed.show();
 }
 
@@ -675,12 +717,7 @@ static void btnLedOff() {
 }
 
 static uint8_t getButtonZone(unsigned long ms) {
-    if (ms < BTN_MS_ZONE1) return 0;
-    if (ms < BTN_MS_ZONE2) return 1;
-    if (ms < BTN_MS_ZONE3) return 2;
-    if (ms < BTN_MS_ZONE4) return 3;
-    if (ms < BTN_MS_ZONE5) return 4;
-    return 5;
+    return (uint8_t)min(ms / BTN_ZONE_STEP_MS, (unsigned long)(BTN_ZONE_COUNT + 1));
 }
 
 void checkBootButton() {
@@ -695,20 +732,22 @@ void checkBootButton() {
 
     btnLed.begin();
     btnLed.setBrightness(40);
-    btnLedSet(0);  // zelená — tlačítko detekováno
+    btnLedSet(0, 0);  // zelená — tlačítko detekováno
 
     unsigned long pressStart = millis();
-    uint8_t zone = 0;
+    uint8_t zone = 0, phase = 0;
 
     // Sleduj zónu dokud je tlačítko stisknuté
     while (digitalRead(PIN_BTN) == LOW) {
-        uint8_t z = getButtonZone(millis() - pressStart);
-        if (z != zone) { zone = z; btnLedSet(zone); }
+        unsigned long held = millis() - pressStart;
+        uint8_t z  = getButtonZone(held);
+        uint8_t ph = (held % BTN_ZONE_STEP_MS / BTN_ALT_MS) & 1;
+        if (z != zone || ph != phase) { zone = z; phase = ph; btnLedSet(zone, phase); }
         delay(10);
     }
 
-    // Zóna 0 nebo 5 = žádná akce
-    if (zone == 0 || zone == 5) {
+    // Krátký stisk nebo přestřeleno = žádná akce
+    if (zone == 0 || zone > BTN_ZONE_COUNT) {
         btnLedOff();
         return;
     }
@@ -716,6 +755,8 @@ void checkBootButton() {
     // Potvrzovací fáze: BTN_CONFIRM_MS blikání, stisk = zrušení
     bool cancelled = false;
     bool blinkOn = true;
+    phase = 0;
+    btnLedSet(zone, phase);
     unsigned long lastBlink = millis();
     unsigned long confirmStart = millis();
 
@@ -723,7 +764,8 @@ void checkBootButton() {
         if (digitalRead(PIN_BTN) == LOW) { cancelled = true; break; }
         if (millis() - lastBlink >= 250) {
             blinkOn = !blinkOn;
-            blinkOn ? btnLedSet(zone) : btnLedOff();
+            if (blinkOn) btnLedSet(zone, ++phase);  // dvoubarevná zóna: bliká střídavě oběma barvami
+            else         btnLedOff();
             lastBlink = millis();
         }
         delay(10);
@@ -737,23 +779,42 @@ void checkBootButton() {
         return;
     }
 
+    // Rezervní zóny 6–10: zatím bez funkce → nic neměnit, nerestartovat, pokračovat v bootu
+    if (zone >= 6) {
+        DLOG(1, "[Button] Zóna %u zatím nemá funkci — nic se nemění.\n", zone);
+        return;
+    }
+
     // Proveď akci
     switch (zone) {
-        case 1:
+        case 1: {
+            // Stav číst z NVS — po resetu ještě není testMode v RTC načtený
+            Preferences p;
+            p.begin("meteo", false);
+            bool on = !p.getBool("testmode", false);
+            p.putBool("testmode", on);
+            p.end();
+            DLOG(1, "[Button] Testovací režim %s.\n", on ? "ZAPNUT" : "VYPNUT");
+            btnLedSet(on ? 1 : 0, 0);  // 2 s svítí: růžová = zapnuto, zelená = vypnuto
+            delay(2000);
+            btnLedOff();
+            break;
+        }
+        case 2:
             DLOGLN(1, "[Button] Reset WiFi přihlašovacích údajů.");
             wifiConfigured = false;
             { WiFiManager wm; wm.resetSettings(); }
             break;
-        case 2:
+        case 3:
             DLOGLN(1, "[Button] Smazání RTC + NVS bufferů.");
             clearAllBuffers();
             break;
-        case 3:
+        case 4:
             DLOGLN(1, "[Button] Factory reset bez WiFi (buffery + bootCount).");
             clearAllBuffers();
             bootCount = 0; lastNTPTime = 0; lastNTPBoot = 0;
             break;
-        case 4:
+        case 5:
             DLOGLN(1, "[Button] Factory reset úplný (buffery + bootCount + WiFi).");
             clearAllBuffers();
             bootCount = 0; lastNTPTime = 0; lastNTPBoot = 0;
@@ -768,7 +829,8 @@ void checkBootButton() {
         Preferences p;
         p.begin("meteo", false);
         p.putUChar("btnact", zone);
-        if (zone == 3 || zone == 4) p.putUChar("ploss", 0);  // factory reset → nuluj čítač výpadků
+        if (zone == 4 || zone == 5) p.putUChar("ploss", 0);  // factory reset → nuluj čítač výpadků
+        if (zone == 5) p.putBool("testmode", false);         // jen úplný reset → zpět na ostré servery
         p.end();
     }
     rtcMagic = 0;
@@ -815,7 +877,7 @@ void setup() {
 
     // detekce výpadku napájení
     bool    powerLoss = (rtcMagic != RTC_MAGIC);
-    uint8_t btnAction = 0;   // != 0 pokud byl restart vyvolán tlačítkem (zóna 1-4)
+    uint8_t btnAction = 0;   // != 0 pokud byl restart vyvolán tlačítkem (zóna 1-5)
     if (powerLoss) {
         rtcMagic      = RTC_MAGIC;
         bufferCount   = 0;
@@ -831,11 +893,12 @@ void setup() {
         Preferences p;
         p.begin("meteo", false);
         nvsCount  = p.getUChar("cnt",    0);
+        testMode  = p.getBool("testmode", false);
         btnAction = p.getUChar("btnact", 0);
         if (btnAction != 0) {
             p.remove("btnact");
             powerLossCnt = p.getUChar("ploss", 0);  // neinkrementuj — nebyl výpadek
-            if (btnAction == 1 || btnAction == 4) wifiConfigured = false;
+            if (btnAction == 2 || btnAction == 5) wifiConfigured = false;
         } else {
             powerLossCnt = p.getUChar("ploss", 0);
             if (powerLossCnt < 255) powerLossCnt++;
@@ -865,11 +928,10 @@ void setup() {
     };
     DLOGLN(1, "");
     DLOGLN(1, "╔══════════════════════════════════════╗");
-#ifdef TEST_MODE
-    DLOGLN(1, "║ LaskaKit Meteo [EXPERIMENT+TEST]     ║");
-#else
-    DLOGLN(1, "║  LaskaKit Meteo Mini [EXPERIMENT]    ║");
-#endif
+    if (useTestServers())
+        DLOGLN(1, "║ LaskaKit Meteo [EXPERIMENT+TEST]     ║");
+    else
+        DLOGLN(1, "║  LaskaKit Meteo Mini [EXPERIMENT]    ║");
     DLOG(1,   "║  Boot #%-5lu  Reset: %-14s ║\n", (unsigned long)bootCount, resetStr());
     DLOG(1,   "║  RTC: %3u/%-3u   NVS: %3u/%-3u          ║\n",
          bufferCount, (uint8_t)BUFFER_MAX, nvsCount, (uint8_t)FLASH_MAX);
@@ -881,25 +943,25 @@ void setup() {
         DLOGLN(1, "║  [!] VÝPADEK NAPÁJENÍ — RTC resetován ║");
     if (btnAction != 0) {
         static const char* const BTN_NAMES[] =
-            {"", "reset WiFi", "smazání bufferů", "factory bez WiFi", "factory úplný"};
-        DLOG(1, "║  [Button] %-26s ║\n", btnAction <= 4 ? BTN_NAMES[btnAction] : "?");
+            {"", "přepnutí test. režimu", "reset WiFi", "smazání bufferů",
+             "factory bez WiFi", "factory úplný"};
+        DLOG(1, "║  [Button] %-26s ║\n", btnAction <= 5 ? BTN_NAMES[btnAction] : "?");
     }
     DLOGLN(1, "╚══════════════════════════════════════╝");
 
     // konfigurace
     if (debugLevel >= 2) {
-#ifdef TEST_MODE
-        DLOGLN(2, "\n[Konfigurace] TESTOVACÍ (TEST_MODE)");
-#else
-        DLOGLN(2, "\n[Konfigurace] ostré data");
-#endif
+        if (useTestServers())
+            DLOGLN(2, "\n[Konfigurace] TESTOVACÍ servery");
+        else
+            DLOGLN(2, "\n[Konfigurace] ostrá data");
         auto host = [](const char* url) -> String {
             String s(url); int a = s.indexOf("//") + 2, b = s.indexOf("/", a);
             return (b > a) ? s.substring(a, b) : s.substring(a);
         };
-        DLOG(2, "  S1 → %s\n", host(serverName1).c_str());
-        DLOG(2, "  S2 → %s\n", host(serverName2).c_str());
-        DLOG(2, "  S3 → %s\n", host(serverName3).c_str());
+        DLOG(2, "  S1 → %s\n", host(serverUrl(1)).c_str());
+        DLOG(2, "  S2 → %s\n", host(serverUrl(2)).c_str());
+        DLOG(2, "  S3 → %s\n", host(serverUrl(3)).c_str());
     }
 
     // inicializace senzorů
