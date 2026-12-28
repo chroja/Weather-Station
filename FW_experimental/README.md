@@ -42,7 +42,7 @@ hodinové záznamy z NVS, pak aktuální data z RTC.
 - LaskaKit DIY Mini Weather Station (ESP32-C3)
 - SHT40 (teplota + vlhkost), BME280 (tlak), LTR390 (UV + světlo)
 - STEMMA QT / Qwiic JST SH 4-pin kabely pro propojení senzorů přes I2C (různé délky)
-- LiPol baterie 900 mAh + solární panel 5V/4W
+- LiPol baterie 900 mAh (původní) nebo cca 3000 mAh (teď osazená) + solární panel 5V/4W
 - USB-C kabel pro nahrání firmwaru
 
 ### Software
@@ -870,7 +870,7 @@ vyčistí sám bez zásahu uživatele.
 | SHT40 | teplota, relativní vlhkost | 0x44 |
 | BME280 | atmosferický tlak | 0x77 |
 | LTR390 | UV index, světlo (ALS) | 0x53 |
-| LiPol 900 mAh | napájení | — |
+| LiPol 900 mAh (původní) / cca 3000 mAh (teď osazená) | napájení | — |
 | Solární panel 5V/4W | dobíjení přes TP4056 | — |
 
 ### Piny
@@ -900,9 +900,8 @@ Piny jsou definovány v `pinout.h` a vybírány automaticky podle `BOARD_VERSION
 | WiFi přenos | ~80–150 mA |
 | Typický průměr (60s cyklus) | nezměřeno; závisí hlavně na délce a četnosti WiFi ([sekce 18](#18-šetření-baterie)) |
 
-Výdrž bez slunce není změřená. Hrubý odhad pro baterii 900 mAh a odesílání každou minutu: 4 s WiFi
-při 100 mA v každém cyklu je asi 160 mAh denně, tedy **necelý týden**. Při slabší baterii se odesílá
-méně často ([sekce 18](#18-šetření-baterie)), takže skutečná výdrž bude delší.
+Výdrž bez slunce není změřená. Pesimistický výpočet vychází na **asi 4,5 dne** s baterií 900 mAh a **asi 15 dní** s baterií 3000 mAh,
+podrobně v [sekci 18](#odhad-výdrže-bez-slunce).
 
 ---
 
@@ -991,6 +990,41 @@ Měří se pořád každou minutu. Baterii nejvíc vybíjí WiFi, proto se zapí
 > **Pozor — téměř prázdná baterie:** firmware se při nízkém napětí nevypíná. Podle dat ze stanice běží i kolem
 > 3,2 V. Kdyby se při vysílání WiFi začala restartovat (v logu `BROWNOUT (!)`), každý restart smaže neodeslaná
 > data v RTC bufferu i čas a WiFi se zapne hned znovu.
+
+### Odhad výdrže bez slunce
+
+**Je to výpočet, ne měření**, a schválně spíš pesimistický. Počítá se od plné baterie do úplného vybití,
+bez jakéhokoli dobíjení ze solárního panelu.
+
+| Úroveň | Napětí | Nabití baterie | Spotřeba za den | 900 mAh (původní) | 3000 mAh (teď osazená) |
+|---|---|---|---|---|---|
+| L0 (každou minutu) | 4,20 → 3,80 V | 100 → 40 % | 265 mAh | 1,6 dne | 5,4 dne |
+| L1 (po 2 min) | 3,80 → 3,70 V | 40 → 12,5 % | 145 mAh | 1,4 dne | 4,5 dne |
+| L2 (po 5 min) | 3,70 → 3,55 V | 12,5 → 4 % | 73 mAh | 0,8 dne | 2,7 dne |
+| L3 (po 10 min) | 3,55 → 3,45 V | 4 → 2,5 % | 49 mAh | 0,2 dne | 0,7 dne |
+| L4 (po 15 min) | 3,45 → 3,30 V | 2,5 → 0,5 % | 41 mAh | 0,4 dne | 1,3 dne |
+| L5 (po 30 min) | pod 3,30 V | 0,5 → 0 % | 33 mAh | 0,1 dne | 0,3 dne |
+| **Celkem** | | | | **asi 4,5 dne** | **asi 15 dní** |
+| Pro srovnání: pořád každou minutu | | | 265 mAh | asi 2,7 dne | asi 9 dní |
+
+**Zkušenost z provozu:** s baterií 3000 mAh a předchozím firmwarem (odesílání každou minutu) stanice
+vydržela asi 2 týdny.
+Bylo to v prosinci, pořád v mlze nebo pod mrakem a s panelem na severní straně, takže panel nejspíš skoro
+nedobíjel. Výpočet pro stejnou baterii a odesílání každou minutu dává jen 9 dní, skutečná výdrž proto bude pravděpodobně delší
+než v tabulce.
+
+Z čeho výpočet vychází:
+
+- **Baterie:** počítá se jen 80 % kapacity (720 mAh z 900, 2400 mAh z 3000) kvůli stárnutí a chladu.
+  Kapacita 3000 mAh je přibližný údaj. Při jiné kapacitě se výdrž mění ve stejném poměru.
+- **Cyklus s odesláním:** 6,5 s, z toho 5 s se zapnutou WiFi při 120 mA a 1,5 s při 40 mA. Délka odpovídá logu
+  z desky před zrychlením (6,4 s), proudy jsou odhad.
+- **Cyklus bez odeslání:** 1,5 s při 40 mA (odhad).
+- **Spánek:** 50 µA (výrobce desky uvádí 23 µA).
+- **Převod napětí na nabití:** obecná vybíjecí křivka LiPol. Konkrétní baterie se může lišit, hlavně pod 3,7 V.
+- **Vybito:** kolem 3,2–3,3 V, pod 3,3 V už zbývá méně než 1 % energie.
+
+Kdyby cyklus s odesláním trval jen 4 s, vyjde stejným výpočtem asi 6,5 dne (900 mAh) a asi 21 dní (3000 mAh).
 
 ### UV jen za světla
 
