@@ -559,7 +559,7 @@ Po bootu uvidíš (při `DEBUG_LEVEL=2`):
 [Odesílání]
   [NVS hodinové průměry] 0 záznamů — nic k odeslání
   [RTC] Fronta: 1/112  [1×1m 0×10m]  čeká: 1
-  [S1 teplota/vlhkost/tlak] 1 řádků → https://k6cpfr-bhnx8n.tmep.cz
+  [S1 teplota/vlhkost/tlak] 1 řádků → https://xxxxxx-yyyyyy.tmep.cz
     → HTTP 200 OK  (834 ms, nové spojení)
   [S2 světlo/UV/abs.vlhkost] 1 řádků → https://...
     → HTTP 200 OK  (212 ms, stejné spojení)

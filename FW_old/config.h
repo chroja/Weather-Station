@@ -14,9 +14,9 @@ const char serverName3[] = "http://xxxxxx-xxxxxx.tmep.cz/index.php?";  // test: 
 #else
 
 // Produkční servery — vyplň své produkční domény z tmep.cz
-const char serverName1[] = "http://byf23v-hgm8j5.tmep.cz/index.php?";  // teplota, vlhkost, tlak
-const char serverName2[] = "http://4eca2k-ba9rv6.tmep.cz/index.php?";  // světlo, UV, abs. vlhkost
-const char serverName3[] = "http://y4a6r6-dja89j.tmep.cz/index.php?";  // baterie
+const char serverName1[] = "http://xxxxxx-yyyyyy.tmep.cz/index.php?";  // teplota, vlhkost, tlak
+const char serverName2[] = "http://xxxxxx-yyyyyy.tmep.cz/index.php?";  // světlo, UV, abs. vlhkost
+const char serverName3[] = "http://xxxxxx-yyyyyy.tmep.cz/index.php?";  // baterie
 
 #endif
 
