@@ -60,7 +60,40 @@
 #define SLEEP_MIN_SEC    30   // minimální spánek při překročení SLEEP_SEC (sekundy)
 #define BOOT_OVERHEAD_MS 60   // boot čas před millis() (ROM bootloader z deep sleep) — kompenzace driftu
 #define WIFI_TIMEOUT_SEC 10   // max. čekání na WiFi připojení (sekundy)
-#define HTTP_TIMEOUT_SEC  8   // max. čekání na odpověď HTTP serveru (sekundy)
+#define WIFI_FAST_TIMEOUT_MS 4000  // rychlé připojení (uložený kanál + BSSID); po selhání → běžné připojení
+#define HTTP_TIMEOUT_SEC  8   // max. čekání na jednu fázi HTTP (TCP spojení / TLS handshake / odpověď)
+#define NET_BUDGET_SEC   45   // časový limit na síť v jednom bootu (WiFi + NTP + všechny POSTy);
+                              // po vyčerpání se odesílání ukončí, data zůstanou v bufferu
+#define NET_MIN_POST_MS 3000  // nezačínat nový POST, pokud z limitu zbývá méně (ms)
+#define HTTP_REUSE        1   // 1 = všechny tři servery přes jedno TLS spojení, 0 = pro každý POST nové
+#define NTP_SYNC_INTERVAL_SEC 3600 // NTP sync jen jednou za tuto dobu; mezi tím běží hodiny ESP32
+#define NTP_RETRY_BOOTS  10   // po neúspěšném syncu zkusit znovu až po tolika připojeních k WiFi (čas už je známý)
+
+// ── Četnost odesílání podle napětí baterie ────────────────────────────────────
+// Měří se pořád stejně (SLEEP_SEC). Při nižším napětí se jen méně často zapíná WiFi;
+// naměřená data zatím čekají v RTC bufferu a odejdou najednou, s původním časem.
+//
+//   vBelow    = řádek platí, když vyhlazené napětí klesne pod tuto hodnotu (V)
+//   sendEvery = odeslat každé N-té měření
+//
+// Řádky řaď od nejvyššího napětí. sendEvery nech nejvýš 30: do bufferu se vejde aspoň
+// 60 minutových záznamů, takže se i po jednom nepovedeném odeslání nic nezprůměruje.
+struct SendLevel {
+    float   vBelow;
+    uint8_t sendEvery;
+};
+static const SendLevel SEND_LEVELS[] = {
+    { 99.0f,  1 },   // L0: od 3.80 V    → každou minutu
+    { 3.80f,  2 },   // L1: pod 3.80 V   → po 2 min
+    { 3.70f,  5 },   // L2: pod 3.70 V   → po 5 min
+    { 3.55f, 10 },   // L3: pod 3.55 V   → po 10 min
+    { 3.45f, 15 },   // L4: pod 3.45 V   → po 15 min
+    { 3.30f, 30 },   // L5: pod 3.30 V   → po 30 min
+};
+#define SEND_LEVEL_COUNT  (sizeof(SEND_LEVELS) / sizeof(SEND_LEVELS[0]))
+#define BAT_HYST_V        0.05f  // návrat k častějšímu odesílání až při napětí o tolik nad prahem (V)
+#define BAT_FILTER_ALPHA  0.3f   // vyhlazení napětí: váha nového měření (1.0 = bez vyhlazení)
+#define BAT_VALID_MIN     2.5f   // nižší napětí = chybné měření → četnost se nemění
 
 // ── RTC RAM buffer (přežije deep sleep, NE výpadek napájení) ─────────────────
 //
@@ -107,10 +140,18 @@
 // a nastav offset (přičte se k surové hodnotě). Kladný = senzor podhodnocuje.
 #define PCB_TEMP_OFFSET   0.0f   // °C offset interního teplotního senzoru ESP32
 
+// ── LTR390 — UV jen za světla ─────────────────────────────────────────────────
+// Když je ALS pod touto hodnotou, UV se neměří a uloží se 0.
+// Jednotky jsou stejné jako „Světlo ALS“ na TMEP; bez krytu nad čidlem 500 ≈ 50 lx
+// (soumrak, UV index prakticky nulový). 0 = vypnuto, UV se měří vždy.
+#define UV_SKIP_ALS_BELOW 500.0f
+#define LTR_TIMEOUT_MS    600   // max. čekání na jednu hodnotu z LTR390 (běžně asi 200 ms)
+
 // ── Debug ─────────────────────────────────────────────────────────────────────
 // 0 = ticho (produkce bez USB) | 1 = chyby + souhrn | 2 = normální | 3 = verbose (CSV)
 // Pokud USB CDC není připojeno, debug level se automaticky nastaví na 0.
 #define DEBUG_LEVEL       3
+#define SERIAL_TX_BUF  4096   // výpis se posílá na pozadí a nebrzdí měření ani síť (B)
 
 // ── Časová zóna (POSIX TZ string) ────────────────────────────────────────────
 // CET-1CEST = střední Evropa: zimní čas UTC+1, letní čas UTC+2
