@@ -32,6 +32,7 @@ hodinové záznamy z NVS, pak aktuální data z RTC.
 15. [Řešení problémů](#15-řešení-problémů)
 16. [Hardware a zapojení](#16-hardware-a-zapojení)
 17. [Referenční tabulky](#17-referenční-tabulky)
+18. [Šetření baterie](#18-šetření-baterie)
 
 ---
 
@@ -197,6 +198,7 @@ Testovací přepínače jsou v `test.h` (odkomentuj tam):
 // #define TEST_SEND
 // #define TEST_ADJSENT
 // #define TEST_RUNDURATION
+// #define TEST_POWERSAVE
 ```
 
 | Přepínač | Zapnutý | Vypnutý |
@@ -205,6 +207,7 @@ Testovací přepínače jsou v `test.h` (odkomentuj tam):
 | `TEST_SEND` | Odešle jen jeden pevný CSV řádek (diagnostika spojení) | Normální provoz |
 | `TEST_ADJSENT` | Spustí 4 unit testy opravy adjSent a vypíše PASS/FAIL na Serial | Normální provoz |
 | `TEST_RUNDURATION` | Spustí unit testy nelineárního encodingu `runDuration` a vypíše PASS/FAIL na Serial | Normální provoz |
+| `TEST_POWERSAVE` | Spustí unit testy šetření baterie (interval NTP, limit na síť, četnost odesílání, UV) a vypíše PASS/FAIL na Serial. **Maže RTC buffer.** Nic neodesílá | Normální provoz |
 | `CLEAR_BUFFERS` | Při startu smaže veškerá neodeslaná data (RTC buffer + NVS flash) | Normální provoz |
 
 > Pro první testování nech `TEST_MODE` zapnutý. Pro produkci zakomentuj: `// #define TEST_MODE`
@@ -218,7 +221,20 @@ Testovací přepínače jsou v `test.h` (odkomentuj tam):
 | `SLEEP_SEC` | `15` | `60` | Perioda měření v sekundách |
 | `SLEEP_MIN_SEC` | `30` | `30` | Minimální spánek při překročení SLEEP_SEC |
 | `WIFI_TIMEOUT_SEC` | `10` | `10` | Max. čekání na WiFi připojení |
-| `HTTP_TIMEOUT_SEC` | `8` | `8` | Max. čekání na odpověď HTTP serveru; při překročení vrací `-1` |
+| `HTTP_TIMEOUT_SEC` | `8` | `8` | Max. čekání na jednu fázi HTTP (spojení / TLS handshake / odpověď); při překročení vrací `-1` |
+| `WIFI_FAST_TIMEOUT_MS` | `4000` | `4000` | Max. čekání na rychlé připojení k WiFi, pak následuje běžné |
+| `NET_BUDGET_SEC` | `45` | `45` | Časový limit na síť v jednom bootu (WiFi + NTP + všechny POSTy) |
+| `NET_MIN_POST_MS` | `3000` | beze změny | Když z limitu zbývá méně, další POST se nespustí |
+| `NTP_SYNC_INTERVAL_SEC` | `3600` | `3600` | Jak často se srovnávají hodiny přes NTP |
+| `NTP_RETRY_BOOTS` | `10` | `10` | Po neúspěšném NTP zkusit znovu až po tolika připojeních k WiFi |
+| `SEND_LEVELS` | tabulka | dle baterie | Četnost odesílání podle napětí ([sekce 18](#18-šetření-baterie)) |
+| `BAT_HYST_V` | `0.05` | `0.05` | O kolik V nad prahem se četnost vrátí zpět |
+| `BAT_FILTER_ALPHA` | `0.3` | `0.3` | Vyhlazení napětí (1.0 = bez vyhlazení) |
+| `BAT_VALID_MIN` | `2.5` | `2.5` | Nižší napětí se bere jako chybné měření |
+| `UV_SKIP_ALS_BELOW` | `500` | dle dat z TMEP | Pod touto hodnotou „Světlo ALS“ se UV neměří a uloží se 0; `0` = měřit vždy |
+| `LTR_TIMEOUT_MS` | `600` | `600` | Max. čekání na jednu hodnotu z LTR390 |
+| `HTTP_REUSE` | `1` | `1` | `1` = všechny tři servery přes jedno TLS spojení, `0` = pro každý POST nové ([sekce 18](#18-šetření-baterie)) |
+| `SERIAL_TX_BUF` | `4096` | `4096` | Vyrovnávací paměť výpisu, aby Serial nebrzdil (B) |
 | `DEBUG_LEVEL` | `3` | `2` | Výchozí debug level (s USB kabelem) |
 | `TIMEZONE` | `CET-1CEST,...` | dle umístění | POSIX TZ string |
 | `HTTP_STALE_RESPONSE` | `"older than last known value"` | beze změny | Řetězec hledaný v HTTP 400 odpovědi; shoda = přeskočit nejstarší záznam a okamžitě retryovat; `""` = vypnuto |
@@ -283,14 +299,13 @@ Po bootu uvidíš (při `DEBUG_LEVEL=2`):
   S2 → yyyyyy-yyyyyy.tmep.cz
   S3 → zzzzzz-zzzzzz.tmep.cz
 
-[Senzory]
-  SHT40:OK  BME280:OK  LTR390:OK
-
 [Měření]
   Baterie: 2240 mV → 4.000 V
   SHT40:  T=22.45°C  RH=58.32%  AH=11.40 g/m³
   BME280: P=1003.21 hPa
-  LTR390: ALS=1024.00  UVS=0.32
+  LTR390: ALS... 1024.00
+  LTR390: UVS... 12.00
+  Senzory: SHT40:OK  BME280:OK  LTR390:OK
 
 [WiFi]
   MojeWifi  RSSI:-58  IP:192.168.1.105
@@ -308,11 +323,11 @@ Po bootu uvidíš (při `DEBUG_LEVEL=2`):
   [NVS hodinové průměry] 0 záznamů — nic k odeslání
   [RTC] Fronta: 1/112  [1×1m 0×10m]  čeká: 1
   [S1 teplota/vlhkost/tlak] 1 řádků → https://k6cpfr-bhnx8n.tmep.cz
-    → HTTP 200 OK  (834 ms)
+    → HTTP 200 OK  (834 ms, nové spojení)
   [S2 světlo/UV/abs.vlhkost] 1 řádků → https://...
-    → HTTP 200 OK  (712 ms)
+    → HTTP 200 OK  (212 ms, stejné spojení)
   [S3 baterie] 1 řádků → https://...
-    → HTTP 200 OK  (598 ms)
+    → HTTP 200 OK  (198 ms, stejné spojení)
   Uvolněno 1 odeslaných slotů, zbývá 0
 
 [Spánek] běh:6823 ms → spánek:8177 ms
@@ -581,7 +596,7 @@ Sent NVS: S1:20 S2:20 S3:20      ← per-server offsety pro NVS buffer
 wakeup
    │
    ├─ WiFi OFF, ADC input, Serial init
-   ├─ delay(100) → USB CDC enumerace
+   ├─ delay(100) jen při USB CDC On Boot (enumerace)
    ├─ debugLevel = Serial ? DEBUG_LEVEL : 0
    ├─ [checkBootButton()]  ← jen při HAS_BUTTON + HAS_NEOPIXEL
    │   ├─ VSENSOR ON, IO5 HIGH → přeskoč (VSENSOR zůstane pro senzory)
@@ -595,19 +610,19 @@ wakeup
    ├─ bootCount++, TZ nastavit
    ├─ [Záhlaví] Boot #, RTC count, NVS count, čas
    │
-   ├─ [Senzory] sht4.begin(), bme.begin(), ltr.begin()
-   │
-   ├─ [Měření]
+   ├─ [Měření]  ← WiFi ještě vypnutá
    │   ├─ readBatVoltage() — analogReadMilliVolts × ADC_TO_BATV
    │   ├─ m.timestamp = getCurrentTimestamp()  ← může být 0 (před NTP)
    │   ├─ readSHT40()      — T, RH, AH (abs. vlhkost dopočítána)
+   │   ├─ updateSendLevel() + decideSend() → odesílat v tomto bootu?
+   │   ├─ startWiFi()      — jen když se má odesílat; připojuje se na pozadí
    │   ├─ readBME280()     — P (forced mode)
-   │   └─ readLTR390()     — UVS + ALS (2× 500ms delay)
+   │   └─ readLTR390()     — ALS, pak UVS (čeká jen na hotovou hodnotu); při malém světle UVS přeskočí → 0
    │
-   ├─ [WiFi + NTP]  ← PŘED uložením do bufferu (aby timestamp byl platný)
+   ├─ [WiFi + NTP]  ← jen když se má odesílat; PŘED uložením do bufferu (aby timestamp byl platný)
    │   ├─ první boot → WiFiManager portál (180s timeout)
-   │   ├─ ostatní   → WiFi.begin() (WIFI_TIMEOUT_SEC × 10 pokusů)
-   │   ├─ [NTP]  syncNTP() → aktualizuje lastNTPTime
+   │   ├─ ostatní   → connectWiFi() počká na rychlé připojení (uložený kanál + BSSID), po selhání běžné
+   │   ├─ [NTP]  syncNTP() jen 1× za NTP_SYNC_INTERVAL_SEC → aktualizuje lastNTPTime
    │   └─ if (m.timestamp==0 && lastNTPTime>0) m.timestamp = lastNTPTime
    │
    ├─ [Buffer]
@@ -625,7 +640,7 @@ wakeup
    │       ├─ per-server offsety: s1Sent, s2Sent, s3Sent
    │       └─ uvolni záznamy přijaté všemi třemi (memmove + dekrementuj Sent)
    │
-   ├─ WiFi.disconnect()
+   ├─ uzavřít TLS spojení, WiFi.disconnect()
    ├─ I2C power OFF
    └─ deep sleep na max(30s, SLEEP_SEC×1000 - elapsed_ms)
 ```
@@ -639,7 +654,11 @@ RTC_DATA_ATTR uint32_t    rtcMagic;        // detekce výpadku napájení
 RTC_DATA_ATTR uint8_t     bufferCount;     // počet záznamů v RTC bufferu
 RTC_DATA_ATTR uint32_t    bootCount;       // čítač probuzení
 RTC_DATA_ATTR uint32_t    lastNTPTime;     // Unix timestamp posledního NTP syncu
-RTC_DATA_ATTR uint32_t    lastNTPBoot;     // bootCount při posledním NTP syncu
+RTC_DATA_ATTR uint8_t     ntpSkipBoots;    // po neúspěšném NTP: kolik připojení ještě nezkoušet
+RTC_DATA_ATTR uint8_t     sendLevel;       // aktuální řádek SEND_LEVELS
+RTC_DATA_ATTR float       batFilt;         // vyhlazené napětí baterie
+RTC_DATA_ATTR uint8_t     measSinceSend;   // počet měření od posledního pokusu o odeslání
+RTC_DATA_ATTR uint8_t     wifiChannel, wifiBssid[6];  // poslední AP pro rychlé připojení
 RTC_DATA_ATTR bool        wifiConfigured;  // příznak prvního WiFi nastavení
 RTC_DATA_ATTR uint8_t     s1Sent, s2Sent, s3Sent;         // per-server offsety (RTC)
 RTC_DATA_ATTR uint8_t     nvs1Sent, nvs2Sent, nvs3Sent;   // per-server offsety (NVS)
@@ -667,12 +686,9 @@ Zápis probíhá ~1× za hodinu (při vzniku nového hodinového průměru).
 
 ### Timestampy bez RTC
 
-Bez externího RTC se čas odhaduje:
-```
-getCurrentTimestamp() = lastNTPTime + (bootCount − lastNTPBoot) × SLEEP_SEC
-```
+Čas drží systémové hodiny ESP32, které běží i v deep sleepu. NTP je srovná 1× za hodinu
+(`NTP_SYNC_INTERVAL_SEC`). Odchylku od minulého srovnání vypíše log: `Odchylka hodin: +2 s`.
 
-Drift je zlomky sekundy na cyklus — pro meteorologii dostačující.
 Pokud `lastNTPTime == 0` (před prvním NTP syncem), vrací 0.
 Měření s `timestamp == 0` se **nezapíše do bufferu** — viz sekce 10.
 
@@ -882,9 +898,11 @@ Piny jsou definovány v `pinout.h` a vybírány automaticky podle `BOARD_VERSION
 | Deep sleep | ~10–15 µA |
 | Aktivní měření | ~20–40 mA |
 | WiFi přenos | ~80–150 mA |
-| Typický průměr (60s cyklus) | ~0.3–0.5 mA |
+| Typický průměr (60s cyklus) | nezměřeno; závisí hlavně na délce a četnosti WiFi ([sekce 18](#18-šetření-baterie)) |
 
-Při kapacitě baterie 900 mAh a solárním panelu 5V/4W vydrží jednotka bez přímého slunce přibližně **75–125 dní** (závisí na WiFi dostupnosti a teplotě).
+Výdrž bez slunce není změřená. Hrubý odhad pro baterii 900 mAh a odesílání každou minutu: 4 s WiFi
+při 100 mA v každém cyklu je asi 160 mAh denně, tedy **necelý týden**. Při slabší baterii se odesílá
+méně často ([sekce 18](#18-šetření-baterie)), takže skutečná výdrž bude delší.
 
 ---
 
@@ -938,3 +956,74 @@ Zápisy: ~1×/hodinu → opotřebení zanedbatelné (wear-leveling)
 | Adafruit NeoPixel | ≥ 1.10 | Library Manager (pouze pro v4.1+, `BOARD_VERSION >= 41`) |
 | WiFiManager (tzapu) | ≥ 2.0 | Library Manager |
 | Arduino ESP32 core | ≥ 2.0 | Boards Manager |
+
+---
+
+## 18. Šetření baterie
+
+Měří se pořád každou minutu. Baterii nejvíc vybíjí WiFi, proto se zapíná co nejméně a na co nejkratší dobu.
+
+### Četnost odesílání podle napětí
+
+| Úroveň | Napětí baterie | Odeslání |
+|---|---|---|
+| L0 | od 3.80 V | každou minutu |
+| L1 | pod 3.80 V | po 2 min |
+| L2 | pod 3.70 V | po 5 min |
+| L3 | pod 3.55 V | po 10 min |
+| L4 | pod 3.45 V | po 15 min |
+| L5 | pod 3.30 V | po 30 min |
+
+- Hodnoty jsou výchozí odhad pro LiPol. Změníš je v `config.h` v tabulce `SEND_LEVELS`.
+- **Data se neztrácejí ani neprůměrují.** Čekají v RTC bufferu s původním časem a odejdou najednou.
+  Buffer udrží aspoň 60 minutových záznamů, tedy i nejdelší interval s jedním nepovedeným pokusem.
+- Napětí se vyhlazuje, aby jeden výkyv četnost nezměnil. Zpět k častějšímu odesílání se stanice vrátí
+  až 0.05 V nad prahem.
+- Po nepovedeném pokusu se další koná až za celý interval, ne hned v další minutě.
+- Po výpadku napájení nebo akci tlačítka se odesílá hned, protože stanice potřebuje zjistit čas.
+
+> **Pozor — TMEP:** data přijdou opožděně, až o 30 minut. Pokud máš na TMEP e-mailové upozornění na
+> nedostupné čidlo, nastav ho na delší dobu, jinak bude při slabé baterii hlásit výpadek.
+
+> **Pozor — výpadek napájení:** neodeslaná data v RTC bufferu zmizí. Při delším intervalu tak můžeš
+> přijít až o 30 minut měření místo jedné minuty.
+
+> **Pozor — téměř prázdná baterie:** firmware se při nízkém napětí nevypíná. Podle dat ze stanice běží i kolem
+> 3,2 V. Kdyby se při vysílání WiFi začala restartovat (v logu `BROWNOUT (!)`), každý restart smaže neodeslaná
+> data v RTC bufferu i čas a WiFi se zapne hned znovu.
+
+### UV jen za světla
+
+Nejdřív se změří světlo (ALS). Pod `UV_SKIP_ALS_BELOW` (500) se UV neměří a uloží se **0**.
+Je to platná nula: odešle se na TMEP a počítá se do průměrů. „Nedostupné“ (prázdná hodnota) zůstává
+jen pro chybu čidla. Měření je pak o 0,6 s kratší.
+
+Práh je ve stejných jednotkách jako „Světlo ALS“ na TMEP. Bez krytu nad čidlem odpovídá 500 asi 50 lx.
+Když kryt hodně stíní, porovnej na TMEP, při jakém ALS se UV index začíná zvedat od nuly, a práh nastav níž.
+
+### Kratší čas na síti
+
+| Změna | Jak funguje |
+|---|---|
+| Rychlé připojení k WiFi | Stanice si pamatuje kanál a adresu routeru, takže síť nehledá. Když to do 4 s nevyjde, připojí se běžně. |
+| Časový limit 45 s | Platí pro WiFi, NTP a všechny POSTy dohromady. TLS handshake měl dřív limit 120 s. Po vyčerpání se vypíše kód `-3` a data zůstanou v bufferu. Poslední POST může limit o několik sekund přetáhnout. |
+| NTP 1× za hodinu | Když server neodpoví, další pokus je až po 10 připojeních k WiFi. |
+
+### Souběh a jedno spojení
+
+| Změna | Jak funguje |
+|---|---|
+| WiFi se připojuje během měření | Napětí baterie, teplota čipu a SHT40 se změří první, při vypnuté WiFi. Pak se spustí připojování a na pozadí se měří tlak a světlo. |
+| LTR390 bez pevného čekání | Čeká se jen na hotovou hodnotu. První hodnota po přepnutí režimu se zahodí, protože mohla začít se starým nastavením. |
+| Jedno TLS spojení pro S1, S2 i S3 | Druhý a třetí POST jde po už otevřeném spojení, mění se jen adresa serveru v hlavičce. Použije se jen pro servery na stejné IP adrese. Když to server odmítne nebo spojení zavře, naváže se nové. |
+| Výpis na pozadí | Serial už nezdržuje měření ani síť. |
+
+> **Ověř po nahrání:** v logu má být u S2 a S3 `stejné spojení` a na TMEP musí hodnoty přijít do správných
+> čidel. Zkus to nejdřív v testovacím režimu. Kdyby ne, nastav `HTTP_REUSE` na `0`.
+
+### Jak ověřit přínos
+
+V logu je před spánkem řádek `[Časy]` s délkou měření, čekání na síť, odeslání a vypnutí WiFi.
+
+Na TMEP u serveru S3 (diagnostika) je třetí hodnota délka předchozího cyklu v sekundách. Porovnej ji
+před nahráním a po něm. Cykly bez odesílání by měly být výrazně kratší než s odesíláním.
