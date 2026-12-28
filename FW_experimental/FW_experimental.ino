@@ -32,6 +32,8 @@
 #include <Wire.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
+#include <esp_sleep.h>
+#include <driver/gpio.h>
 #include <esp_sntp.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
@@ -137,7 +139,25 @@ const char* serverUrl(uint8_t srv) {
     }
 }
 
+// Akce tlačítka. Čísla se při restartu předávají přes NVS ("btnact"), pořadí zón na nich nezávisí
+enum BtnAction : uint8_t {
+    ACT_NONE = 0, ACT_TEST_MODE, ACT_WIFI, ACT_BUFFERS, ACT_FACTORY, ACT_FACTORY_ALL, ACT_FULL_TEST
+};
+
 #include "test.h"
+#ifdef TEST_SUITE
+// Dlouhý výpadek WiFi se testuje s menšími limity bufferu (viz test.h)
+static const uint8_t REAL_TIER0 = TIER0_MAX, REAL_TIER1 = TIER1_MAX;
+#undef  TIER0_MAX
+#undef  TIER1_MAX
+#define TIER0_MAX  (outShortTiers() ? OUT_TIER0 : REAL_TIER0)
+#define TIER1_MAX  (outShortTiers() ? OUT_TIER1 : REAL_TIER1)
+#define NVS_SPACE  testNvsSpace()
+#define NVS_IN_TEST_MODE  testNvsActive()
+#else
+#define NVS_SPACE  "meteo"
+#define NVS_IN_TEST_MODE  false
+#endif
 
 // ----------------------------------------
 // Timestamp
@@ -343,6 +363,11 @@ void startWiFi() {
         esp_wifi_set_storage(WIFI_STORAGE_RAM);
     }
 
+#ifdef TEST_SUITE
+    // Simulovaný výpadek: jen v RAM jiný název sítě, takže proběhne skutečný neúspěšný pokus
+    if (outDown()) strcpy(wifiSsid, "VYPADEK-SIMULACE");
+#endif
+
     // Známý kanál + BSSID → bez hledání sítě na všech kanálech
     wifiFast = wifiHaveCreds && wifiChannel != 0;
     if      (wifiFast)      WiFi.begin(wifiSsid, wifiPass, wifiChannel, wifiBssid);
@@ -365,8 +390,12 @@ bool connectWiFi() {
 
     DPRINT(1, "  WiFi");
     unsigned long t0 = wifiT0;
+    uint32_t fastMs = WIFI_FAST_TIMEOUT_MS, normalMs = WIFI_TIMEOUT_SEC * 1000UL;
+#ifdef TEST_SUITE
+    if (outQuickWait()) fastMs = normalMs = OUT_QUICK_WAIT_MS;   // zkrácení testu
+#endif
     if (wifiFast) {
-        if (waitWiFi(t0, WIFI_FAST_TIMEOUT_MS, true)) {
+        if (waitWiFi(t0, fastMs, true)) {
             DLOG(1, " OK  (rychlé, kanál %u, %lu ms od zapnutí)\n", wifiChannel, millis() - wifiT0);
             return true;
         }
@@ -376,7 +405,7 @@ bool connectWiFi() {
         WiFi.begin(wifiSsid, wifiPass);
         t0 = millis();
     }
-    if (waitWiFi(t0, WIFI_TIMEOUT_SEC * 1000UL, false)) {
+    if (waitWiFi(t0, normalMs, false)) {
         saveWiFiChannel();
         DLOG(1, " OK  (kanál %u, %lu ms od zapnutí)\n", wifiChannel, millis() - wifiT0);
         return true;
@@ -423,7 +452,7 @@ void nvsEnsureLoaded() {
     if (nvsLoaded) return;
     if (nvsCount > 0) {
         Preferences p;
-        p.begin("meteo", true);
+        p.begin(NVS_SPACE, true);
         p.getBytes("buf", nvsLocalBuf, nvsCount * sizeof(Measurement));
         p.end();
         DLOG(2, "  [NVS] Načteno %u záznamů z flash\n", nvsCount);
@@ -434,7 +463,7 @@ void nvsEnsureLoaded() {
 // Zapíše nvsLocalBuf + nvsCount do NVS (volej po každé změně)
 void nvsFlush() {
     Preferences p;
-    p.begin("meteo", false);
+    p.begin(NVS_SPACE, false);
     p.putUChar("cnt", nvsCount);
     if (nvsCount > 0)
         p.putBytes("buf", nvsLocalBuf, nvsCount * sizeof(Measurement));
@@ -510,7 +539,7 @@ void flashAppend() {
     if (s3Sent >= 6) s3Sent -= 6; else s3Sent = 0;
 
     // V testovacím režimu se do NVS nezapisuje — zůstávají tam neodeslaná ostrá data
-    if (testMode) {
+    if (testMode && !NVS_IN_TEST_MODE) {
         DLOGLN(1, "  [NVS] Testovací režim — hodinový průměr zahozen");
         return;
     }
@@ -609,41 +638,39 @@ String buildCsvRow(uint32_t ts,
          + "\n";
 }
 
-// Sestaví CSV z pole záznamů (RTC nebo NVS buffer)
-String buildCsvFrom(const Measurement* buf, uint8_t from, uint8_t count,
-                    uint8_t srv, int rssi) {
-    String csv;
-    csv.reserve((count - from) * 55);
-    for (uint8_t i = from; i < count; i++) {
+// Připojí ke CSV záznamy from..to-1 z RTC nebo NVS bufferu. Vrací false, když na řádek nestačí paměť
+bool appendCsv(String& csv, const Measurement* buf, uint8_t from, uint8_t to, uint8_t srv, int rssi) {
+    for (uint8_t i = from; i < to; i++) {
         const Measurement& m = buf[i];
+        String row;
         if (srv == 1)
-            csv += buildCsvRow(m.timestamp,
-                               m.temperature > -99.f ? String(m.temperature, 2) : "",
-                               m.relHumidity  >= 0.f ? String(m.relHumidity, 2) : "",
-                               m.pressure     >= 0.f ? String(m.pressure, 2)    : "",
-                               m.batVoltage, rssi);
+            row = buildCsvRow(m.timestamp,
+                              m.temperature > -99.f ? String(m.temperature, 2) : "",
+                              m.relHumidity  >= 0.f ? String(m.relHumidity, 2) : "",
+                              m.pressure     >= 0.f ? String(m.pressure, 2)    : "",
+                              m.batVoltage, rssi);
         else if (srv == 2)
-            csv += buildCsvRow(m.timestamp,
-                               m.als         >= 0.f ? String(m.als, 2)         : "",
-                               m.uvs         >= 0.f ? String(m.uvs, 2)         : "",
-                               m.absHumidity >= 0.f ? String(m.absHumidity, 4) : "",
-                               m.batVoltage, rssi);
+            row = buildCsvRow(m.timestamp,
+                              m.als         >= 0.f ? String(m.als, 2)         : "",
+                              m.uvs         >= 0.f ? String(m.uvs, 2)         : "",
+                              m.absHumidity >= 0.f ? String(m.absHumidity, 4) : "",
+                              m.batVoltage, rssi);
         else  // srv == 3: diagnostika (PCB temp + výpadky napájení + délka runu)
-            csv += buildCsvRow(m.timestamp,
-                               m.pcbTemp > -99.f ? String(m.pcbTemp, 1) : "",
-                               String(m.powerLossCnt),
-                               (m.runDuration <= 150)
-                                   ? String(m.runDuration / 10.0f, 1)
-                                   : String((int)(m.runDuration - 135)),
-                               m.batVoltage, rssi);
+            row = buildCsvRow(m.timestamp,
+                              m.pcbTemp > -99.f ? String(m.pcbTemp, 1) : "",
+                              String(m.powerLossCnt),
+                              (m.runDuration <= 150)
+                                  ? String(m.runDuration / 10.0f, 1)
+                                  : String((int)(m.runDuration - 135)),
+                              m.batVoltage, rssi);
+        if (!row.endsWith("\n") || !csv.concat(row)) return false;
     }
-    csv.trim();
-    return csv;
+    return true;
 }
 
 // Vypíše náhled CSV: ≤4 řádky celé, jinak první 2 + "... N dalších ..." + poslední 2
 // Volej jen uvnitř bloku (debugLevel >= 3).
-void printCsvPreview(const String& csv, uint8_t rowCount) {
+void printCsvPreview(const String& csv, uint16_t rowCount) {
     if (rowCount <= 4) {
         Serial.println(csv);
         return;
@@ -703,7 +730,7 @@ int httpPostOnce(const char* url, const String& host, const String& body, uint32
 }
 
 int httpPostCsv(const char* label, const char* url, const String& csvBody,
-                uint8_t rowCount, uint8_t& failCount, int16_t& lastCode) {
+                uint16_t rowCount, uint8_t& failCount, int16_t& lastCode) {
     DLOG(1, "  [%s] %u řádků → %s\n", label, rowCount, url);
 
     // Časový limit na síť — když zbývá málo, POST nespouštět (= neúspěch, data zůstanou v bufferu)
@@ -755,6 +782,10 @@ int httpPostCsv(const char* label, const char* url, const String& csvBody,
                 && sizeof(HTTP_STALE_RESPONSE) > 1
                 && resp.indexOf(HTTP_STALE_RESPONSE) >= 0) {
             DLOG(1, "    → HTTP 400 staré datum — přeskočuji nejstarší záznam  (%lu ms)\n", millis() - t);
+            DLOG(2, "    Odpověď: %.200s\n", resp.c_str());
+#ifdef TEST_SUITE
+            simStale++;
+#endif
             return HTTP_STALE;
         }
         failCount++;
@@ -792,41 +823,79 @@ void printQueueSummary(const Measurement* buf, uint8_t from, uint8_t total) {
     }
 }
 
-// Odešle NVS flash buffer (hodinové průměry) — nejdřív, před RTC daty
-void sendNvsBuffered(int rssi) {
-    if (testMode) return;  // v NVS jsou ostrá data → počkají na návrat do ostrého režimu
-    if (nvsCount == 0) return;
-    uint8_t minSent = min({nvs1Sent, nvs2Sent, nvs3Sent});
-    if (minSent >= nvsCount) return;
+// Odešle všechna čekající data: hodinové průměry z NVS a za nimi RTC buffer, od nejstaršího.
+// Na každý server jde JEDEN POST. TMEP odmítne řádek s datem starším, než kdy přijal předchozí POST
+// (HTTP 400, viz README sekce 10). Při dvou POSTech za sebou by tak druhou dávku celou zahodil.
+// withNvs = false: hodinové průměry vynechat (v testovacím režimu jsou v NVS ostrá data, ta počkají).
+void sendBuffered(int rssi, bool withNvs) {
+    if (testMode && !NVS_IN_TEST_MODE) withNvs = false;
+    uint8_t nvsTotal = withNvs ? nvsCount : 0;
+    if (nvsTotal > 0) {
+        nvsEnsureLoaded();
+        uint8_t minNvs = min({nvs1Sent, nvs2Sent, nvs3Sent});
+        DLOG(1, "[NVS fronta] %u/%u  (S1:%u S2:%u S3:%u odesláno | čeká: %u)\n",
+             nvsCount, (uint8_t)FLASH_MAX, nvs1Sent, nvs2Sent, nvs3Sent, nvsCount - minNvs);
+        if (debugLevel >= 2 && nvsCount > minNvs) printQueueSummary(nvsLocalBuf, minNvs, nvsCount - minNvs);
+    }
 
-    nvsEnsureLoaded();
-    uint8_t pending = nvsCount - minSent;
-
-    DLOG(1, "[NVS fronta] %u/%u  (S1:%u S2:%u S3:%u odesláno | čeká: %u)\n",
-         nvsCount, (uint8_t)FLASH_MAX, nvs1Sent, nvs2Sent, nvs3Sent, pending);
-    if (debugLevel >= 2) {
-        printQueueSummary(nvsLocalBuf, minSent, pending);
+    uint8_t minSent = min({s1Sent, s2Sent, s3Sent});
+    uint8_t cnt0 = 0, cnt1 = 0;
+    for (uint16_t i = 0; i < bufferCount; i++) {
+        if      (buffer[i].tier == 0) cnt0++;
+        else if (buffer[i].tier == 1) cnt1++;
+    }
+    DLOG(1, "[RTC fronta] %u/%u  [%u×1m %u×10m]  (S1:%u S2:%u S3:%u | čeká: %u)\n",
+         bufferCount, (uint8_t)BUFFER_MAX, cnt0, cnt1,
+         s1Sent, s2Sent, s3Sent, bufferCount - minSent);
+    if (debugLevel >= 2 && bufferCount > minSent) {
+        printQueueSummary(buffer, minSent, bufferCount - minSent);
         DLOGLN(2, "");
     }
 
-    auto sendNvsServer = [&](uint8_t srv, const char* label, const char* url,
-                              uint8_t& sent, uint8_t& fail, int16_t& lastCode) {
-        while (sent < nvsCount) {
-            String csv = buildCsvFrom(nvsLocalBuf, sent, nvsCount, srv, rssi);
-            int code = httpPostCsv(label, url, csv, nvsCount - sent, fail, lastCode);
-            if (code == 200)        { sent = nvsCount; return; }
-            else if (code == HTTP_STALE) sent++;   // přeskočit nejstarší, zkusit znovu
-            else                         return;   // jiná chyba → příští boot
+    auto sendServer = [&](uint8_t srv, const char* label, const char* url,
+                          uint8_t& nSent, uint8_t& sent, uint8_t& fail, int16_t& lastCode) {
+        while (nSent < nvsTotal || sent < bufferCount) {
+            // Kdyby na celou dávku nestačila paměť, zkusit jen starší polovinu
+            uint16_t nvsRows = nSent < nvsTotal ? nvsTotal - nSent : 0;
+            uint16_t rows    = nvsRows + (bufferCount - sent);
+            String   csv;
+            for (;; rows /= 2) {
+                if (rows == 0) { DLOG(1, "  [%s] málo paměti, neodesláno\n", label); return; }
+                uint16_t n = min(rows, nvsRows);
+                csv = String();
+                if (csv.reserve(rows * 60)
+                        && appendCsv(csv, nvsLocalBuf, nSent, nSent + n, srv, rssi)
+                        && appendCsv(csv, buffer, sent, sent + (rows - n), srv, rssi)) break;
+            }
+            csv.trim();
+            int code = httpPostCsv(label, url, csv, rows, fail, lastCode);
+            if (code == 200) {
+                uint16_t n = min(rows, nvsRows);
+                nSent += n;
+                sent  += rows - n;
+            } else if (code == HTTP_STALE) {
+                // Server má novější data, tenhle řádek už nikdy nepřijme → přeskočit, jinak by se fronta zasekla
+                const Measurement& lost = nvsRows ? nvsLocalBuf[nSent] : buffer[sent];
+                DLOG(1, "    Zahozeno: řádek %s\n", formatTimestamp(lost.timestamp).c_str());
+#ifdef TEST_SUITE
+                testRowSkipped(srv, lost.tier);
+#endif
+                if (nvsRows) nSent++; else sent++;
+            } else return;   // jiná chyba → příští boot
         }
         DLOG(2, "  [%s] vše odesláno\n", label);
     };
 
-    sendNvsServer(1, "NVS/S1 T+RH+P",      serverUrl(1), nvs1Sent, s1Fail, s1LastCode);
-    sendNvsServer(2, "NVS/S2 ALS+UV+AH",  serverUrl(2), nvs2Sent, s2Fail, s2LastCode);
-    sendNvsServer(3, "NVS/S3 diagnostika", serverUrl(3), nvs3Sent, s3Fail, s3LastCode);
+    sendServer(1, "S1 T+RH+P",      serverUrl(1), nvs1Sent, s1Sent, s1Fail, s1LastCode);
+    sendServer(2, "S2 ALS+UV+AH",  serverUrl(2), nvs2Sent, s2Sent, s2Fail, s2LastCode);
+    sendServer(3, "S3 diagnostika", serverUrl(3), nvs3Sent, s3Sent, s3Fail, s3LastCode);
 
-    // Compact — smazat záznamy přijaté všemi třemi servery
-    uint8_t compact = min({nvs1Sent, nvs2Sent, nvs3Sent});
+    if (s1Fail > 0 || s2Fail > 0 || s3Fail > 0)
+        DLOG(1, "  Selhání: S1=%u×(%d) S2=%u×(%d) S3=%u×(%d)\n",
+             s1Fail, s1LastCode, s2Fail, s2LastCode, s3Fail, s3LastCode);
+
+    // Uvolnit záznamy vyřízené u všech tří serverů
+    uint8_t compact = nvsTotal > 0 ? min({nvs1Sent, nvs2Sent, nvs3Sent}) : 0;
     if (compact > 0) {
         memmove(nvsLocalBuf, nvsLocalBuf + compact,
                 (nvsCount - compact) * sizeof(Measurement));
@@ -835,49 +904,7 @@ void sendNvsBuffered(int rssi) {
         nvsFlush();
         DLOG(2, "  [NVS] Uvolněno %u hodinových záznamů, zbývá %u\n", compact, nvsCount);
     }
-}
-
-// Odešle RTC buffer (minutová + desetiminutová data)
-void sendAllBuffered(int rssi) {
-    uint8_t minSent = min({s1Sent, s2Sent, s3Sent});
-
-    uint8_t cnt0 = 0, cnt1 = 0;
-    for (uint16_t i = 0; i < bufferCount; i++) {
-        if      (buffer[i].tier == 0) cnt0++;
-        else if (buffer[i].tier == 1) cnt1++;
-    }
-
-    DLOG(1, "[RTC fronta] %u/%u  [%u×1m %u×10m]  (S1:%u S2:%u S3:%u | čeká: %u)\n",
-         bufferCount, (uint8_t)BUFFER_MAX, cnt0, cnt1,
-         s1Sent, s2Sent, s3Sent, bufferCount - minSent);
-
-    if (debugLevel >= 2 && bufferCount > minSent) {
-        printQueueSummary(buffer, minSent, bufferCount - minSent);
-        DLOGLN(2, "");
-    }
-
-    auto sendServer = [&](uint8_t srv, const char* label, const char* url,
-                          uint8_t& sent, uint8_t& fail, int16_t& lastCode) {
-        while (sent < bufferCount) {
-            String csv = buildCsvFrom(buffer, sent, bufferCount, srv, rssi);
-            int code = httpPostCsv(label, url, csv, bufferCount - sent, fail, lastCode);
-            if (code == 200)         { sent = bufferCount; return; }
-            else if (code == HTTP_STALE) sent++;   // přeskočit nejstarší, zkusit znovu
-            else                         return;   // jiná chyba → příští boot
-        }
-        DLOG(2, "  [%s] vše odesláno\n", label);
-    };
-
-    sendServer(1, "RTC/S1 T+RH+P",      serverUrl(1), s1Sent, s1Fail, s1LastCode);
-    sendServer(2, "RTC/S2 ALS+UV+AH",  serverUrl(2), s2Sent, s2Fail, s2LastCode);
-    sendServer(3, "RTC/S3 diagnostika", serverUrl(3), s3Sent, s3Fail, s3LastCode);
-
-    if (s1Fail > 0 || s2Fail > 0 || s3Fail > 0)
-        DLOG(1, "  Selhání: S1=%u×(%d) S2=%u×(%d) S3=%u×(%d)\n",
-             s1Fail, s1LastCode, s2Fail, s2LastCode, s3Fail, s3LastCode);
-
-    // Compact RTC — uvolní záznamy přijaté všemi třemi servery
-    uint8_t compact = min({s1Sent, s2Sent, s3Sent});
+    compact = min({s1Sent, s2Sent, s3Sent});
     if (compact > 0) {
         memmove(buffer, buffer + compact, (bufferCount - compact) * sizeof(Measurement));
         bufferCount -= compact;
@@ -914,24 +941,26 @@ static Adafruit_NeoPixel btnLed(1, PIN_LED, NEO_GRB + NEO_KHZ800);
 #define C_WHITE  {50, 50, 50}
 #define C_RED    {50,  0,  0}
 #define C_PINK   {50,  0, 50}
-static const uint8_t ZONE_COLORS[BTN_ZONE_COUNT + 2][2][3] = {
-    {C_GREEN, C_GREEN},  //  0: normální boot
-    {C_PINK,  C_PINK },  //  1: testovací režim
-    {C_BLUE,  C_BLUE },  //  2: reset WiFi
-    {C_CYAN,  C_CYAN },  //  3: smaž buffery
-    {C_WHITE, C_WHITE},  //  4: factory bez WiFi
-    {C_RED,   C_RED  },  //  5: factory úplný
-    {C_BLUE,  C_RED  },  //  6: rezerva
-    {C_GREEN, C_WHITE},  //  7: rezerva
-    {C_PINK,  C_CYAN },  //  8: rezerva
-    {C_RED,   C_WHITE},  //  9: rezerva
-    {C_BLUE,  C_GREEN},  // 10: rezerva
-    {C_GREEN, C_GREEN},  // 11: přestřeleno
+// Zóny podle délky stisku. Jiné pořadí = jen přehodit řádky (a opravit config.h a README, sekce 14)
+struct BtnZone { BtnAction action; uint8_t color[2][3]; };
+static const BtnZone BTN_ZONES[BTN_ZONE_COUNT + 2] = {
+    {ACT_NONE,        {C_GREEN, C_GREEN}},  //  0: normální boot
+    {ACT_TEST_MODE,   {C_PINK,  C_PINK }},  //  1: testovací režim
+    {ACT_FULL_TEST,   {C_BLUE,  C_RED  }},  //  2: celý test
+    {ACT_NONE,        {C_GREEN, C_WHITE}},  //  3: rezerva
+    {ACT_NONE,        {C_PINK,  C_CYAN }},  //  4: rezerva
+    {ACT_NONE,        {C_RED,   C_WHITE}},  //  5: rezerva
+    {ACT_NONE,        {C_BLUE,  C_GREEN}},  //  6: rezerva
+    {ACT_WIFI,        {C_BLUE,  C_BLUE }},  //  7: reset WiFi
+    {ACT_BUFFERS,     {C_CYAN,  C_CYAN }},  //  8: smaž buffery
+    {ACT_FACTORY,     {C_WHITE, C_WHITE}},  //  9: factory bez WiFi
+    {ACT_FACTORY_ALL, {C_RED,   C_RED  }},  // 10: factory úplný
+    {ACT_NONE,        {C_GREEN, C_GREEN}},  // 11: přestřeleno, nic se nestane
 };
 
 // phase 0/1 = první/druhá barva zóny
 static void btnLedSet(uint8_t zone, uint8_t phase) {
-    const uint8_t* c = ZONE_COLORS[zone][phase & 1];
+    const uint8_t* c = BTN_ZONES[zone].color[phase & 1];
     btnLed.setPixelColor(0, btnLed.Color(c[0], c[1], c[2]));
     btnLed.show();
 }
@@ -943,6 +972,30 @@ static void btnLedOff() {
 
 static uint8_t getButtonZone(unsigned long ms) {
     return (uint8_t)min(ms / BTN_ZONE_STEP_MS, (unsigned long)(BTN_ZONE_COUNT + 1));
+}
+
+// Celý test jen v testovacím režimu a s nabitou baterií. Jinak se nic nesmaže a boot pokračuje normálně
+static bool fullTestAllowed() {
+    bool on = useTestServers();
+#ifndef TEST_MODE
+    Preferences p;                        // po resetu ještě není testMode v RTC načtený
+    p.begin("meteo", true);
+    on = p.getBool("testmode", false);
+    p.end();
+#endif
+    if (!on) {
+        Serial.println("[Button] Celý test NESPUŠTĚN: stanice je v ostrém režimu, vymyšlená data by šla mezi ostrá.");
+        Serial.println("         Nejdřív zapni testovací režim (růžová zóna).");
+        ledSignal(255, 0, 255, 1000, 3);   // 3× dlouze růžově = zapni testovací režim
+        return false;
+    }
+    float v = readBatVoltage();
+    if (!(v > TEST_MIN_BATTERY_V)) {
+        Serial.printf("[Button] Celý test NESPUŠTĚN: baterie má %.2f V, potřebuje víc než %.2f V.\n", v, TEST_MIN_BATTERY_V);
+        ledSignal(255, 0, 0, 1000, 3);     // 3× dlouze červeně = nabij baterii
+        return false;
+    }
+    return true;
 }
 
 void checkBootButton() {
@@ -1004,15 +1057,17 @@ void checkBootButton() {
         return;
     }
 
-    // Rezervní zóny 6–10: zatím bez funkce → nic neměnit, nerestartovat, pokračovat v bootu
-    if (zone >= 6) {
+    // Rezervní zóny: zatím bez funkce → nic neměnit, nerestartovat, pokračovat v bootu
+    BtnAction action = BTN_ZONES[zone].action;
+    if (action == ACT_NONE) {
         DLOG(1, "[Button] Zóna %u zatím nemá funkci — nic se nemění.\n", zone);
         return;
     }
+    if (action == ACT_FULL_TEST && !fullTestAllowed()) return;
 
     // Proveď akci
-    switch (zone) {
-        case 1: {
+    switch (action) {
+        case ACT_TEST_MODE: {
             // Stav číst z NVS — po resetu ještě není testMode v RTC načtený
             Preferences p;
             p.begin("meteo", false);
@@ -1020,42 +1075,47 @@ void checkBootButton() {
             p.putBool("testmode", on);
             p.end();
             DLOG(1, "[Button] Testovací režim %s.\n", on ? "ZAPNUT" : "VYPNUT");
-            btnLedSet(on ? 1 : 0, 0);  // 2 s svítí: růžová = zapnuto, zelená = vypnuto
+            btnLedSet(on ? zone : 0, 0);  // 2 s svítí: růžová = zapnuto, zelená = vypnuto
             delay(2000);
             btnLedOff();
             break;
         }
-        case 2:
+        case ACT_WIFI:
             DLOGLN(1, "[Button] Reset WiFi přihlašovacích údajů.");
             wifiConfigured = false;
             { WiFiManager wm; wm.resetSettings(); }
             break;
-        case 3:
+        case ACT_BUFFERS:
             DLOGLN(1, "[Button] Smazání RTC + NVS bufferů.");
             clearAllBuffers();
             break;
-        case 4:
+        case ACT_FACTORY:
             DLOGLN(1, "[Button] Factory reset bez WiFi (buffery + bootCount).");
             clearAllBuffers();
             bootCount = 0; lastNTPTime = 0;
             break;
-        case 5:
+        case ACT_FACTORY_ALL:
             DLOGLN(1, "[Button] Factory reset úplný (buffery + bootCount + WiFi).");
             clearAllBuffers();
             bootCount = 0; lastNTPTime = 0;
             wifiConfigured = false;
             { WiFiManager wm; wm.resetSettings(); }
             break;
+        case ACT_FULL_TEST:
+            DLOGLN(1, "[Button] Celý test: po restartu začne odpočet.");
+            break;
+        case ACT_NONE:
+            break;
     }
 
-    // Ulož zónu do NVS — přežije restart spolehlivě (RTC zápisy nemusí být flushed)
+    // Ulož akci do NVS — přežije restart spolehlivě (RTC zápisy nemusí být flushed)
     // rtcMagic = 0 → powerLoss detekce → zaručený reset bootCount přes powerLoss blok
     {
         Preferences p;
         p.begin("meteo", false);
-        p.putUChar("btnact", zone);
-        if (zone == 4 || zone == 5) p.putUChar("ploss", 0);  // factory reset → nuluj čítač výpadků
-        if (zone == 5) p.putBool("testmode", false);         // jen úplný reset → zpět na ostré servery
+        p.putUChar("btnact", action);
+        if (action == ACT_FACTORY || action == ACT_FACTORY_ALL) p.putUChar("ploss", 0);  // factory reset → nuluj čítač výpadků
+        if (action == ACT_FACTORY_ALL) p.putBool("testmode", false);         // jen úplný reset → zpět na ostré servery
         p.end();
     }
     rtcMagic = 0;
@@ -1066,6 +1126,54 @@ void checkBootButton() {
 }
 
 #endif  // HAS_BUTTON && HAS_NEOPIXEL
+
+// ----------------------------------------
+// Signalizace a konec testů
+
+#ifdef TEST_SUITE
+// Blikne LED count× dané barvy. LED i čidla mají společné napájení, zapne se jen na dobu blikání
+void ledSignal(uint8_t r, uint8_t g, uint8_t b, uint16_t ms, uint8_t count) {
+#ifdef HAS_NEOPIXEL
+    pinMode(PIN_I2C_PWR, OUTPUT);
+    digitalWrite(PIN_I2C_PWR, HIGH);
+    delay(5);
+    btnLed.begin();
+    btnLed.setBrightness(40);
+    for (uint8_t i = 0; i < count; i++) {
+        if (i) delay(ms / 2);
+        btnLed.setPixelColor(0, btnLed.Color(r, g, b));
+        btnLed.show();
+        delay(ms);
+        btnLedOff();
+    }
+    digitalWrite(PIN_I2C_PWR, LOW);
+#endif
+}
+
+// Konec testů: stanice neměří ani neodesílá, jen bliká (zelená = vše prošlo, červená = chyba) až do resetu.
+// Mezi bliknutími lehký spánek. Hluboký by po každém probuzení vypsal hlášku ROM za tabulku.
+void testEndLoop(bool ok) {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    Wire.end();
+    Serial.flush();
+#ifdef HAS_NEOPIXEL
+    // Piny si ve spánku nechají úroveň: jinak by se mohla rozsvítit LED nebo přijít nesmysly do záznamu
+    gpio_sleep_sel_dis((gpio_num_t)PIN_I2C_PWR);
+    gpio_sleep_sel_dis((gpio_num_t)PIN_LED);
+    gpio_sleep_sel_dis((gpio_num_t)TX);
+    esp_sleep_enable_timer_wakeup(TEST_END_BLINK_SEC * 1000000ULL);
+    for (;;) {
+        ledSignal(ok ? 0 : 255, ok ? 255 : 0, 0, 100, 1);
+        esp_light_sleep_start();
+    }
+#else
+    digitalWrite(PIN_I2C_PWR, LOW);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+    esp_deep_sleep_start();   // bez LED: spát až do resetu
+#endif
+}
+#endif
 
 // ----------------------------------------
 // setup / loop
@@ -1089,6 +1197,12 @@ void setup() {
 #ifdef CLEAR_BUFFERS
     clearAllBuffers();
 #endif
+#ifdef TEST_SUITE
+    if (testPlanInit()) {
+        if (testPlan & PLAN_QUICK) testAllStart();
+        startMs = millis();   // odpočet a testy nepočítat do délky cyklu
+    }
+#endif
 #ifdef TEST_ADJSENT
     Serial.println("\n[TEST_ADJSENT] Spouštím testy adjSent...");
     testAdjSent();
@@ -1109,7 +1223,7 @@ void setup() {
 
     // detekce výpadku napájení
     bool    powerLoss = (rtcMagic != RTC_MAGIC);
-    uint8_t btnAction = 0;   // != 0 pokud byl restart vyvolán tlačítkem (zóna 1-5)
+    uint8_t btnAction = 0;   // != 0 pokud byl restart vyvolán tlačítkem (BtnAction)
     if (powerLoss) {
         rtcMagic      = RTC_MAGIC;
         bufferCount   = 0;
@@ -1134,7 +1248,7 @@ void setup() {
         if (btnAction != 0) {
             p.remove("btnact");
             powerLossCnt = p.getUChar("ploss", 0);  // neinkrementuj — nebyl výpadek
-            if (btnAction == 2 || btnAction == 5) wifiConfigured = false;
+            if (btnAction == ACT_WIFI || btnAction == ACT_FACTORY_ALL) wifiConfigured = false;
         } else {
             powerLossCnt = p.getUChar("ploss", 0);
             if (powerLossCnt < 255) powerLossCnt++;
@@ -1180,8 +1294,8 @@ void setup() {
     if (btnAction != 0) {
         static const char* const BTN_NAMES[] =
             {"", "přepnutí test. režimu", "reset WiFi", "smazání bufferů",
-             "factory bez WiFi", "factory úplný"};
-        DLOG(1, "║  [Button] %-26s ║\n", btnAction <= 5 ? BTN_NAMES[btnAction] : "?");
+             "factory bez WiFi", "factory úplný", "celý test"};
+        DLOG(1, "║  [Button] %-26s ║\n", btnAction <= ACT_FULL_TEST ? BTN_NAMES[btnAction] : "?");
     }
     DLOGLN(1, "╚══════════════════════════════════════╝");
 
@@ -1211,6 +1325,9 @@ void setup() {
     m.pcbTemp       = -100.0f;
     m.relHumidity   = m.pressure = m.absHumidity = m.als = m.uvs = -1.0f;
     m.batVoltage    = readBatVoltage();
+#ifdef TEST_SUITE
+    boardSimBegin(m.batVoltage);
+#endif
     m.pcbTemp       = temperatureRead() + PCB_TEMP_OFFSET;
     DLOG(2, "  ESP32 PCB: %.1f°C\n", m.pcbTemp);
     m.timestamp     = getCurrentTimestamp();
@@ -1219,6 +1336,9 @@ void setup() {
     // četnost odesílání podle baterie
     uint8_t sendEvery = SEND_LEVELS[updateSendLevel(m.batVoltage)].sendEvery;
     bool    wantSend  = decideSend(sendEvery);
+#ifdef TEST_SUITE
+    simCheckDecision(wantSend);
+#endif
     if (wantSend) startWiFi();   // připojuje se na pozadí, zatím se měří tlak a světlo
 
     bool bmeOK = bme.begin(BME280_ADDR);
@@ -1296,13 +1416,21 @@ void setup() {
     }
 
     // odesílání
+#ifdef TEST_SUITE
+    uint16_t simRowsWaiting = bufferCount;
+    outBeforeSend(wantSend, wifiConnected);
+    testAllSend(wifiConnected);
+#endif
     if (wifiConnected) {
         DLOGLN(1, "\n[Odesílání]");
 #ifdef TEST_SEND
         sendTest();
 #else
-        sendNvsBuffered(rssi);   // nejdřív nejstarší NVS data (hodinové průměry)
-        sendAllBuffered(rssi);   // pak aktuální RTC data (minutová + desetiminutová)
+        bool withNvs = true;
+#ifdef TEST_SUITE
+        withNvs = !boardSimSkipNvs();   // při simulaci baterie posílat jen simulovaná data
+#endif
+        sendBuffered(rssi, withNvs);    // všechno čekající najednou, od nejstaršího
 #endif 
     }
     unsigned long tSent = millis();
@@ -1310,6 +1438,17 @@ void setup() {
         netClient.stop();
         WiFi.disconnect(true);
     }
+
+#ifdef TEST_SUITE
+    testAllFinish();
+#endif
+    uint32_t periodMs = SLEEP_SEC * 1000UL, minSleepMs = SLEEP_MIN_SEC * 1000UL;
+#ifdef TEST_SUITE
+    if (boardSimFast()) { periodMs = SIM_PERIOD_SEC * 1000UL; minSleepMs = SIM_MIN_SLEEP_MS; }
+    simCheckSent(wantSend, wifiConnected, simRowsWaiting);
+    outAfterSend(wifiConnected);
+    if (testReport()) testEndLoop(repBad == 0);   // po posledním testu tabulka a konec, dál jen reset
+#endif
 
     // spánek
     digitalWrite(PIN_I2C_PWR, LOW);
@@ -1321,9 +1460,12 @@ void setup() {
             ? (uint8_t)tenths
             : (uint8_t)min(135UL + elapsedMs / 1000UL, 255UL);
     }
-    uint64_t sleepUs = (SLEEP_SEC * 1000UL > elapsedMs + BOOT_OVERHEAD_MS)
-                       ? ((uint64_t)(SLEEP_SEC * 1000UL - elapsedMs - BOOT_OVERHEAD_MS)) * 1000ULL
-                       : (uint64_t)SLEEP_MIN_SEC * 1000000ULL;
+    uint64_t sleepUs = (periodMs > elapsedMs + BOOT_OVERHEAD_MS)
+                       ? ((uint64_t)(periodMs - elapsedMs - BOOT_OVERHEAD_MS)) * 1000ULL
+                       : (uint64_t)minSleepMs * 1000ULL;
+#ifdef TEST_SUITE
+    if (boardSimFast()) sleepUs = max(sleepUs, (uint64_t)minSleepMs * 1000ULL);   // i když běh skončí těsně před koncem periody
+#endif
     DLOG(1, "\n[Časy] měření %lu ms | čekání na síť %lu ms | odeslání %lu ms | vypnutí WiFi %lu ms\n",
          tMeas - startMs, tNet - tMeas, tSent - tNet, millis() - tSent);
     DLOG(1, "\n[Spánek] běh:%lu ms → spánek:%llu ms\n\n", elapsedMs, sleepUs / 1000ULL);

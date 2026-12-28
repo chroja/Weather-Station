@@ -50,7 +50,7 @@ TMEP.cz je to nejlepší místo, které jsem našel. Díky!
 | SHT40 | teplota, relativní vlhkost | 0x44 |
 | BME280 | atmosferický tlak | 0x77 |
 | LTR390 | UV index, světlo (ALS) | 0x53 |
-| LiPol 900 mAh | napájení | — |
+| LiPol 900 mAh (původní) / cca 3000 mAh (teď osazená) | napájení | — |
 | Solární panel 5V/4W | dobíjení | — |
 
 ## Struktura repozitáře
@@ -60,6 +60,8 @@ Weather-Station/
 ├── FW_experimental/      ← aktivní firmware (vyvíjet zde)
 │   ├── FW_experimental.ino
 │   ├── config.h          ← konfigurace (perioda, buffer, debug level)
+│   ├── test.h            ← testy a jejich přepínače
+│   ├── pinout.h          ← piny podle verze desky
 │   ├── secrets.h         ← URL serverů (gitignore, spravuje uživatel)
 │   ├── secrets.h.example ← šablona pro secrets.h
 │   └── README.md         ← detailní dokumentace firmwaru
@@ -73,10 +75,18 @@ Weather-Station/
 - **Dvouúrovňový offline buffer** — RTC RAM (~7 h) + NVS flash (~6 dní);
   data přežijí výpadek WiFi i výpadek napájení v různé granularitě
 - **Batch HTTPS POST** na TMEP.cz — tři servery, per-server tracking bez duplicit
-- **Adaptivní timestampy** — NTP sync + odhad z boot counteru, bez externího RTC
+- **Čas bez externího RTC** — hodiny ESP32 běží i v deep sleepu, NTP je srovná 1× za hodinu
 - **Měření PCB teploty** — interní teplotní senzor ESP32 čipu
-- **Deep sleep** — typická průměrná spotřeba ~0.3–0.5 mA (60s cyklus)
+- **Deep sleep** — průměrná spotřeba podle výpočtu asi 6 mA při odesílání každou minutu a asi 1,8 mA
+  při odesílání po 30 min (není změřeno, viz [sekce 18](FW_experimental/README.md#18-šetření-baterie))
+- **Odesílání podle napětí baterie** — měří se každou minutu, při nižším napětí se odesílá méně často (až po 30 min)
+- **Menu na tlačítku s barevnou LED** (deska v4.1+) — testovací režim, celý test desky a resety
+  ([sekce 14](FW_experimental/README.md#14-boot-tlačítko-pouze-v41))
+- **Celý test na desce** — asi 30 minut, simuluje vybíjení baterie a výpadek WiFi a na konci vypíše tabulku
+  ([výsledky](FW_experimental/README.md#43-přepínače-v-fw_experimentalino))
 - **Debug levely 0–3**, automatická detekce USB připojení
+
+Při testování vznikl i interní pomocný nástroj, který ukládá výpis ze sériové linky do txt. Vede se jako samostatný projekt.
 
 ## Rychlý start
 

@@ -38,22 +38,24 @@
 
 // Zóny tlačítka (platné pouze s HAS_BUTTON + HAS_NEOPIXEL)
 // Každá zóna trvá BTN_ZONE_STEP_MS; zóna N začíná po N × BTN_ZONE_STEP_MS od stisku.
+// Pořadí, barvy a názvy akcí: tabulka BTN_ZONES v .ino. Resety jsou na konci, úplný jako poslední.
 //    0: zelená           — normální boot (žádná akce)
 //    1: růžová           — přepnout testovací režim (testovací URL) zapnuto/vypnuto
-//    2: modrá            — reset WiFi přihlašovacích údajů
-//    3: cyan             — smaž RTC + NVS buffery
-//    4: bílá             — factory reset bez WiFi (buffery + bootCount reset)
-//    5: červená          — factory reset úplný (buffery + bootCount + WiFi)
-//    6: modrá + červená  — rezerva (bez funkce)
-//    7: zelená + bílá    — rezerva (bez funkce)
-//    8: růžová + cyan    — rezerva (bez funkce)
-//    9: červená + bílá   — rezerva (bez funkce)
-//   10: modrá + zelená   — rezerva (bez funkce)
+//    2: modrá + červená  — celý test (jen v testovacím režimu a s baterií nad TEST_MIN_BATTERY_V)
+//    3: zelená + bílá    — rezerva (bez funkce)
+//    4: růžová + cyan    — rezerva (bez funkce)
+//    5: červená + bílá   — rezerva (bez funkce)
+//    6: modrá + zelená   — rezerva (bez funkce)
+//    7: modrá            — reset WiFi přihlašovacích údajů
+//    8: cyan             — smaž RTC + NVS buffery
+//    9: bílá             — factory reset bez WiFi (buffery + bootCount reset)
+//   10: červená          — factory reset úplný (buffery + bootCount + WiFi)
 //   11: zelená           — přestřelil jsi (žádná akce)
-#define BTN_ZONE_COUNT   10  // počet zón s nastavením (barvy: ZONE_COLORS v .ino)
+#define BTN_ZONE_COUNT   10  // počet zón s nastavením (tabulka BTN_ZONES v .ino)
 #define BTN_ZONE_STEP_MS 1500  // ms: délka jedné zóny
 #define BTN_ALT_MS       250   // ms: rychlost střídání barev u dvoubarevných zón
 #define BTN_CONFIRM_MS 5000  // ms: délka potvrzovacího blikání před provedením akce
+#define TEST_MIN_BATTERY_V 3.80f  // celý test jde tlačítkem spustit jen s baterií nad touto hodnotou (V)
 
 // ── Konfigurace chování ───────────────────────────────────────────────────────
 #define SLEEP_SEC        60   // cílová perioda měření v sekundách (včetně doby běhu)
