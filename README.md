@@ -5,6 +5,15 @@ Zvládne výpadek WiFi až **~7 dní** bez ztráty dat díky dvouúrovňovému o
 
 ---
 
+## 📖 Články o stanici
+
+| [<img src="clanky/soubory/stanice-na-miste.jpg" alt="Meteostanice na zdi domu" width="400">](clanky/stavba-meteostanice.md) | [<img src="clanky/soubory/rozebrana-stanice.jpg" alt="Rozebraná stanice na stole" width="400">](clanky/setreni-baterie.md) |
+|---|---|
+| **[Meteostanice z obchodu mi nestačily. Tak jsem si postavil vlastní](clanky/stavba-meteostanice.md)** | **[Mlha, zima a prázdná baterie mě donutily překopat meteostanici](clanky/setreni-baterie.md)** |
+| Celá stanice od začátku: proč vznikla, z čeho je a jak funguje. | Poslední změny: jak stanice šetří baterii, nové menu na tlačítku a výsledky testů. |
+
+---
+
 ## Poděkování
 
 Velké díky patří dvěma projektům, bez kterých by tato meteostanice nevznikla:
@@ -66,6 +75,10 @@ Weather-Station/
 │   ├── secrets.h.example ← šablona pro secrets.h
 │   └── README.md         ← detailní dokumentace firmwaru
 ├── FW_old/               ← původní referenční firmware (neupravovat)
+├── clanky/               ← články o stanici a jejich obrázky
+│   ├── stavba-meteostanice.md ← celá stanice od začátku
+│   ├── setreni-baterie.md     ← poslední změny a šetření baterie
+│   └── soubory/
 ├── LICENSE               ← licence (CC BY-NC-SA 4.0)
 ├── TODO.md               ← plán vývoje
 └── README.md             ← tento soubor

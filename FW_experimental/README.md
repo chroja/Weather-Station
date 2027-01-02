@@ -1059,7 +1059,7 @@ Zelenobílá zóna připraví stanici na přenesení ven, aby se neodeslala data
 
 - RESET nebo odpojení baterie během čekání spustí celých 10 minut znovu. Baterii tak můžeš při skládání odpojit.
   Takové odpojení se nezapočítá do výpadků napájení.
-- Režim je vyzkoušený na desce (2. 1. 2027).
+- Režim i jeho odvolání jsou vyzkoušené na desce (2. 1. 2027).
 - Dobu čekání mění `TRANSPORT_WAIT_SEC` v `config.h`. Když se stanice venku nestihne vychladit, první hodnoty
   teploty budou vyšší; pak dobu prodluž.
 - Se zapnutým přepínačem `TEST_MODE` v `FW_experimental.ino` jdou data dál na testovací servery.
@@ -1073,7 +1073,6 @@ růžovou zónou nebo novým přenosem ven.
 - Když tlačítko pustíš dřív, čekání pokračuje.
 - Samotný RESET režim neodvolá. Čip ESP32-C3 ho nerozezná od připojení baterie, a to má čekání spustit znovu.
 - Stejně čekání ukončí i RESET a růžová zóna: taky zapne testovací režim.
-- Odvolání zatím není potvrzené na desce.
 
 ### Testovací režim
 

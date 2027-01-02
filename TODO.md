@@ -31,8 +31,8 @@
 - [x] **Jeden POST na server** — data z NVS i RTC najednou, po dlouhém výpadku se už nezahazují novější záznamy
 - [x] **Testovací režim za běhu** — růžová zóna tlačítka, uložený v NVS
 - [x] **Celý test na desce** — výpadek WiFi + simulace baterie + závěrečná tabulka (asi 30 min, tlačítkem nebo přepínači v `test.h`)
-- [x] **Přenos ven** — zóna tlačítka: ostré servery, vynulování, 10 min čekání; na desce vyzkoušeno.
-  Odvolání podržením tlačítka (asi 4 s) je napsané, na desce zatím nepotvrzené
+- [x] **Přenos ven** — zóna tlačítka: ostré servery, vynulování, 10 min čekání,
+  odvolání podržením tlačítka (asi 4 s); obojí na desce vyzkoušeno
 
 ---
 
