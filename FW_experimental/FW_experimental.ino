@@ -143,7 +143,8 @@ const char* serverUrl(uint8_t srv) {
 enum BtnAction : uint8_t {
     ACT_NONE = 0, ACT_TEST_MODE, ACT_WIFI, ACT_BUFFERS, ACT_FACTORY, ACT_FACTORY_ALL, ACT_FULL_TEST,
     ACT_TRANSPORT,        // přenos ven: čekání ještě neskončilo (v NVS zůstává i po výpadku napájení)
-    ACT_TRANSPORT_DONE    // přenos ven: čekání skončilo, první běžné měření
+    ACT_TRANSPORT_DONE,   // přenos ven: čekání skončilo, první běžné měření
+    ACT_TRANSPORT_CANCEL  // přenos ven: odvolán tlačítkem, zapnul se testovací režim
 };
 
 #include "test.h"
@@ -1111,7 +1112,8 @@ void checkBootButton() {
             clearAllBuffers();
             bootCount = 0; lastNTPTime = 0;
             break;
-        case ACT_TRANSPORT_DONE:   // jen vnitřní stav, v BTN_ZONES není
+        case ACT_TRANSPORT_DONE:   // jen vnitřní stavy, v BTN_ZONES nejsou
+        case ACT_TRANSPORT_CANCEL:
         case ACT_NONE:
             break;
     }
@@ -1135,8 +1137,30 @@ void checkBootButton() {
     esp_restart();
 }
 
+// Blikne modře a zjistí, jestli uživatel drží tlačítko (TRANSPORT_CANCEL_MS bez přerušení = odvolat).
+// Pull-up tlačítka je na VSENSOR, takže stav jde přečíst jen při zapnutém napájení LED
+static bool transportBlink() {
+    digitalWrite(PIN_I2C_PWR, HIGH);
+    delay(5);
+    btnLed.begin();
+    btnLed.setBrightness(40);
+    btnLed.setPixelColor(0, btnLed.Color(0, 0, 255));
+    btnLed.show();
+    delay(100);
+    unsigned long t0 = millis();
+    bool held = false;
+    while (!held && digitalRead(PIN_BTN) == LOW) {   // při držení modrá svítí trvale
+        held = millis() - t0 >= TRANSPORT_CANCEL_MS;
+        delay(10);
+    }
+    btnLedOff();
+    if (!held) digitalWrite(PIN_I2C_PWR, LOW);
+    return held;
+}
+
 // Přenos ven: TRANSPORT_WAIT_SEC neměřit ani neodesílat, jen modře blikat. Pak restart do běžného provozu.
-// Akce se v NVS přepíše až na konci, takže reset nebo odpojení baterie spustí čekání znovu od začátku
+// Akce se v NVS přepíše až na konci, takže reset nebo odpojení baterie spustí čekání znovu od začátku.
+// Tlačítko RESET čekání odvolat nemůže: ESP32-C3 ho nerozezná od připojení baterie (obojí je power-on)
 void transportWait() {
     DLOG(1, "\n[Přenos ven] %u min bez měření a odesílání, modrá LED bliká.\n", (unsigned)(TRANSPORT_WAIT_SEC / 60));
     Wire.end();
@@ -1146,18 +1170,31 @@ void transportWait() {
     gpio_sleep_sel_dis((gpio_num_t)PIN_I2C_PWR);
     gpio_sleep_sel_dis((gpio_num_t)PIN_LED);
     gpio_sleep_sel_dis((gpio_num_t)TX);
+    pinMode(PIN_BTN, INPUT);
     esp_sleep_enable_timer_wakeup(TRANSPORT_BLINK_SEC * 1000000ULL);
+    bool cancelled = false;
     unsigned long t0 = millis();   // běží i během lehkého spánku
     while (millis() - t0 < TRANSPORT_WAIT_SEC * 1000UL) {
-        ledSignal(0, 0, 255, 100, 1);
+        cancelled = transportBlink();
+        if (cancelled) break;
         esp_light_sleep_start();
     }
     Preferences p;
     p.begin("meteo", false);
-    p.putUChar("btnact", ACT_TRANSPORT_DONE);   // po restartu se nezapočítá výpadek napájení
+    if (cancelled) p.putBool("testmode", true);   // stanice je nejspíš ještě doma → data jen na testovací servery
+    p.putUChar("btnact", cancelled ? ACT_TRANSPORT_CANCEL : ACT_TRANSPORT_DONE);   // po restartu se nezapočítá výpadek napájení
     p.end();
+    if (cancelled) {
+        DLOGLN(1, "[Přenos ven] Odvoláno tlačítkem, testovací režim ZAPNUT.");
+        btnLed.setPixelColor(0, btnLed.Color(255, 0, 255));
+        btnLed.show();   // 2 s svítí růžová = testovací režim zapnut
+        delay(2000);
+        while (digitalRead(PIN_BTN) == LOW) delay(10);   // po restartu by držené tlačítko otevřelo menu
+        btnLedOff();
+        delay(50);
+    }
     rtcMagic = 0;                               // po restartu znovu načíst stav z NVS
-    DLOGLN(1, "[Přenos ven] Konec čekání, začíná běžný provoz.");
+    if (!cancelled) DLOGLN(1, "[Přenos ven] Konec čekání, začíná běžný provoz.");
     Serial.flush();
     esp_restart();
 }
@@ -1337,8 +1374,9 @@ void setup() {
     if (btnAction != 0) {
         static const char* const BTN_NAMES[] =
             {"", "přepnutí test. režimu", "reset WiFi", "smazání bufferů",
-             "factory bez WiFi", "factory úplný", "celý test", "přenos ven", "přenos ven (konec)"};
-        DLOG(1, "║  [Button] %-26s ║\n", btnAction <= ACT_TRANSPORT_DONE ? BTN_NAMES[btnAction] : "?");
+             "factory bez WiFi", "factory úplný", "celý test", "přenos ven", "přenos ven (konec)",
+             "přenos ven (odvolán)"};
+        DLOG(1, "║  [Button] %-26s ║\n", btnAction <= ACT_TRANSPORT_CANCEL ? BTN_NAMES[btnAction] : "?");
     }
     DLOGLN(1, "╚══════════════════════════════════════╝");
 

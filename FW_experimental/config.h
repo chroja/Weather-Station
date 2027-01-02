@@ -57,6 +57,7 @@
 #define BTN_CONFIRM_MS 5000  // ms: délka potvrzovacího blikání před provedením akce
 #define TRANSPORT_WAIT_SEC  600  // přenos ven: jak dlouho po zapnutí režimu neměřit a neodesílat (s)
 #define TRANSPORT_BLINK_SEC 2    // přenos ven: jak často při čekání blikne modrá LED (s)
+#define TRANSPORT_CANCEL_MS 1500  // přenos ven: jak dlouho po rozsvícení LED držet tlačítko, aby se režim odvolal (ms)
 #define TEST_MIN_BATTERY_V 3.80f  // celý test jde tlačítkem spustit jen s baterií nad touto hodnotou (V)
 
 // ── Konfigurace chování ───────────────────────────────────────────────────────

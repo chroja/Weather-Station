@@ -483,6 +483,7 @@ výpadek při téměř prázdné baterii a spotřebu. Jestli jsou řádky vidět
 | `BTN_ALT_MS` | `250` | beze změny | Rychlost střídání barev u dvoubarevných zón (ms) |
 | `TRANSPORT_WAIT_SEC` | `600` | `600` | Přenos ven: jak dlouho stanice neměří a neodesílá (s) |
 | `TRANSPORT_BLINK_SEC` | `2` | beze změny | Přenos ven: jak často při čekání blikne modrá LED (s) |
+| `TRANSPORT_CANCEL_MS` | `1500` | beze změny | Přenos ven: jak dlouho po rozsvícení LED držet tlačítko, aby se režim odvolal (ms) |
 | `TEST_MIN_BATTERY_V` | `3.80f` | beze změny | Celý test jde tlačítkem spustit jen s baterií nad touto hodnotou (V) |
 | `BTN_CONFIRM_MS` | `5000` | beze změny | Délka potvrzovacího blikání před provedením akce (ms); jen při `BOARD_VERSION >= 41` |
 
@@ -1021,6 +1022,16 @@ Zelenobílá zóna připraví stanici na přenesení ven, aby se neodeslala data
 - Dobu čekání mění `TRANSPORT_WAIT_SEC` v `config.h`. Když se stanice venku nestihne vychladit, první hodnoty
   teploty budou vyšší; pak dobu prodluž.
 - Se zapnutým přepínačem `TEST_MODE` v `FW_experimental.ino` jdou data dál na testovací servery.
+
+**Odvolání během čekání:** podrž uživatelské tlačítko (IO5, ne RESET). Do 2 s se modrá rozsvítí trvale, drž dál,
+dokud se barva nezmění na růžovou (celkem asi 4 s). Zapne se **testovací režim** a stanice po restartu hned měří
+a odesílá na **testovací servery**, i když před přenosem ven běžela v ostrém režimu. Na ostré servery se vrátíš
+růžovou zónou nebo novým přenosem ven.
+
+- Smazaná data a vynulovaná počítadla odvolání nevrátí.
+- Když tlačítko pustíš dřív, čekání pokračuje.
+- Samotný RESET režim neodvolá. Čip ESP32-C3 ho nerozezná od připojení baterie, a to má čekání spustit znovu.
+- Stejně čekání ukončí i RESET a růžová zóna: taky zapne testovací režim.
 
 ### Testovací režim
 
