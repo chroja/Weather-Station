@@ -141,7 +141,9 @@ const char* serverUrl(uint8_t srv) {
 
 // Akce tlačítka. Čísla se při restartu předávají přes NVS ("btnact"), pořadí zón na nich nezávisí
 enum BtnAction : uint8_t {
-    ACT_NONE = 0, ACT_TEST_MODE, ACT_WIFI, ACT_BUFFERS, ACT_FACTORY, ACT_FACTORY_ALL, ACT_FULL_TEST
+    ACT_NONE = 0, ACT_TEST_MODE, ACT_WIFI, ACT_BUFFERS, ACT_FACTORY, ACT_FACTORY_ALL, ACT_FULL_TEST,
+    ACT_TRANSPORT,        // přenos ven: čekání ještě neskončilo (v NVS zůstává i po výpadku napájení)
+    ACT_TRANSPORT_DONE    // přenos ven: čekání skončilo, první běžné měření
 };
 
 #include "test.h"
@@ -947,7 +949,7 @@ static const BtnZone BTN_ZONES[BTN_ZONE_COUNT + 2] = {
     {ACT_NONE,        {C_GREEN, C_GREEN}},  //  0: normální boot
     {ACT_TEST_MODE,   {C_PINK,  C_PINK }},  //  1: testovací režim
     {ACT_FULL_TEST,   {C_BLUE,  C_RED  }},  //  2: celý test
-    {ACT_NONE,        {C_GREEN, C_WHITE}},  //  3: rezerva
+    {ACT_TRANSPORT,   {C_GREEN, C_WHITE}},  //  3: přenos ven
     {ACT_NONE,        {C_PINK,  C_CYAN }},  //  4: rezerva
     {ACT_NONE,        {C_RED,   C_WHITE}},  //  5: rezerva
     {ACT_NONE,        {C_BLUE,  C_GREEN}},  //  6: rezerva
@@ -1104,6 +1106,12 @@ void checkBootButton() {
         case ACT_FULL_TEST:
             DLOGLN(1, "[Button] Celý test: po restartu začne odpočet.");
             break;
+        case ACT_TRANSPORT:
+            DLOGLN(1, "[Button] Přenos ven: ostrý režim, buffery a počítadla smazány, WiFi zůstává.");
+            clearAllBuffers();
+            bootCount = 0; lastNTPTime = 0;
+            break;
+        case ACT_TRANSPORT_DONE:   // jen vnitřní stav, v BTN_ZONES není
         case ACT_NONE:
             break;
     }
@@ -1114,14 +1122,43 @@ void checkBootButton() {
         Preferences p;
         p.begin("meteo", false);
         p.putUChar("btnact", action);
-        if (action == ACT_FACTORY || action == ACT_FACTORY_ALL) p.putUChar("ploss", 0);  // factory reset → nuluj čítač výpadků
-        if (action == ACT_FACTORY_ALL) p.putBool("testmode", false);         // jen úplný reset → zpět na ostré servery
+        // factory reset a přenos ven → nuluj čítač výpadků
+        if (action == ACT_FACTORY || action == ACT_FACTORY_ALL || action == ACT_TRANSPORT) p.putUChar("ploss", 0);
+        // jen úplný reset a přenos ven → zpět na ostré servery
+        if (action == ACT_FACTORY_ALL || action == ACT_TRANSPORT) p.putBool("testmode", false);
         p.end();
     }
     rtcMagic = 0;
 
     Serial.flush();
     delay(200);
+    esp_restart();
+}
+
+// Přenos ven: TRANSPORT_WAIT_SEC neměřit ani neodesílat, jen modře blikat. Pak restart do běžného provozu.
+// Akce se v NVS přepíše až na konci, takže reset nebo odpojení baterie spustí čekání znovu od začátku
+void transportWait() {
+    DLOG(1, "\n[Přenos ven] %u min bez měření a odesílání, modrá LED bliká.\n", (unsigned)(TRANSPORT_WAIT_SEC / 60));
+    Wire.end();
+    digitalWrite(PIN_I2C_PWR, LOW);
+    Serial.flush();
+    // Piny si v lehkém spánku nechají úroveň (stejně jako v testEndLoop)
+    gpio_sleep_sel_dis((gpio_num_t)PIN_I2C_PWR);
+    gpio_sleep_sel_dis((gpio_num_t)PIN_LED);
+    gpio_sleep_sel_dis((gpio_num_t)TX);
+    esp_sleep_enable_timer_wakeup(TRANSPORT_BLINK_SEC * 1000000ULL);
+    unsigned long t0 = millis();   // běží i během lehkého spánku
+    while (millis() - t0 < TRANSPORT_WAIT_SEC * 1000UL) {
+        ledSignal(0, 0, 255, 100, 1);
+        esp_light_sleep_start();
+    }
+    Preferences p;
+    p.begin("meteo", false);
+    p.putUChar("btnact", ACT_TRANSPORT_DONE);   // po restartu se nezapočítá výpadek napájení
+    p.end();
+    rtcMagic = 0;                               // po restartu znovu načíst stav z NVS
+    DLOGLN(1, "[Přenos ven] Konec čekání, začíná běžný provoz.");
+    Serial.flush();
     esp_restart();
 }
 
@@ -1245,6 +1282,12 @@ void setup() {
         nvsCount  = p.getUChar("cnt",    0);
         testMode  = p.getBool("testmode", false);
         btnAction = p.getUChar("btnact", 0);
+#if defined(HAS_BUTTON) && defined(HAS_NEOPIXEL)
+        if (btnAction == ACT_TRANSPORT) {
+            p.end();
+            transportWait();   // nevrací se, končí restartem
+        }
+#endif
         if (btnAction != 0) {
             p.remove("btnact");
             powerLossCnt = p.getUChar("ploss", 0);  // neinkrementuj — nebyl výpadek
@@ -1294,8 +1337,8 @@ void setup() {
     if (btnAction != 0) {
         static const char* const BTN_NAMES[] =
             {"", "přepnutí test. režimu", "reset WiFi", "smazání bufferů",
-             "factory bez WiFi", "factory úplný", "celý test"};
-        DLOG(1, "║  [Button] %-26s ║\n", btnAction <= ACT_FULL_TEST ? BTN_NAMES[btnAction] : "?");
+             "factory bez WiFi", "factory úplný", "celý test", "přenos ven", "přenos ven (konec)"};
+        DLOG(1, "║  [Button] %-26s ║\n", btnAction <= ACT_TRANSPORT_DONE ? BTN_NAMES[btnAction] : "?");
     }
     DLOGLN(1, "╚══════════════════════════════════════╝");
 

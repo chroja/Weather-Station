@@ -42,7 +42,7 @@
 //    0: zelená           — normální boot (žádná akce)
 //    1: růžová           — přepnout testovací režim (testovací URL) zapnuto/vypnuto
 //    2: modrá + červená  — celý test (jen v testovacím režimu a s baterií nad TEST_MIN_BATTERY_V)
-//    3: zelená + bílá    — rezerva (bez funkce)
+//    3: zelená + bílá    — přenos ven: ostrý režim, vynulovat počítadla a data, 10 min počkat
 //    4: růžová + cyan    — rezerva (bez funkce)
 //    5: červená + bílá   — rezerva (bez funkce)
 //    6: modrá + zelená   — rezerva (bez funkce)
@@ -55,6 +55,8 @@
 #define BTN_ZONE_STEP_MS 1500  // ms: délka jedné zóny
 #define BTN_ALT_MS       250   // ms: rychlost střídání barev u dvoubarevných zón
 #define BTN_CONFIRM_MS 5000  // ms: délka potvrzovacího blikání před provedením akce
+#define TRANSPORT_WAIT_SEC  600  // přenos ven: jak dlouho po zapnutí režimu neměřit a neodesílat (s)
+#define TRANSPORT_BLINK_SEC 2    // přenos ven: jak často při čekání blikne modrá LED (s)
 #define TEST_MIN_BATTERY_V 3.80f  // celý test jde tlačítkem spustit jen s baterií nad touto hodnotou (V)
 
 // ── Konfigurace chování ───────────────────────────────────────────────────────

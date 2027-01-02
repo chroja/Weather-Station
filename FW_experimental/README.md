@@ -110,7 +110,7 @@ Na [tmep.cz](https://tmep.cz) vytvoř tři nové senzory:
 | Senzor | Doporučený název | Kanály |
 |---|---|---|
 | S1 | Meteo — teplota/vlhkost/tlak | GUID=teplota (°C), GUID 2=rel. vlhkost (%), GUID 3=tlak (hPa) |
-| S2 | Meteo — světlo/UV/abs.vlhkost | GUID=světlo ALS, GUID 2=UV index, GUID 3=abs. vlhkost (g/m³) |
+| S2 | Meteo — světlo/UV/abs.vlhkost | GUID=světlo ALS (surová hodnota), GUID 2=UV (surová hodnota), GUID 3=abs. vlhkost (g/m³) |
 | S3 | Meteo — diagnostika | GUID=PCB teplota (°C), GUID 2=výpadky napájení, GUID 3=délka runu (s) |
 
 ### 3.2 Zjistit URL senzorů
@@ -133,10 +133,13 @@ V nastavení každého senzoru nastav popisky kanálů:
 - voltage a rssi jsou výchozí a nedají se v administraci změnit
 
 **S2:**
-- GUID (1. hodnota): název `Světlo ALS`
-- GUID 2 (2. hodnota): název `UV index`
+- GUID (1. hodnota): název `Světlo ALS` — bez jednotky, surová hodnota čidla
+- GUID 2 (2. hodnota): název `UV surové` — bez jednotky, surová hodnota čidla
 - GUID 3 (3. hodnota): název `Abs. vlhkost` — jednotka `g/m³`
 - voltage a rssi jsou výchozí a nedají se v administraci změnit
+
+> **Pozor:** světlo a UV odcházejí tak, jak je vrátí LTR390 (zisk 6×, rozlišení 18 bitů). Firmware je nepřepočítává,
+> takže to **nejsou luxy ani UV index**. Hodí se na sledování průběhu dne, ne na porovnání s předpovědí.
 
 **S3:**
 - GUID (1. hodnota): název `PCB teplota` — jednotka `°C`  *(interní senzor ESP32, ±3–5°C odchylka)*
@@ -478,6 +481,8 @@ výpadek při téměř prázdné baterii a spotřebu. Jestli jsou řádky vidět
 | `BOARD_VERSION` | `41` | dle desky | Verze desky × 10 (`35` = v3.5/v3.6, `41` = v4.1+); při ≥ 41 se automaticky aktivují `HAS_BUTTON` a `HAS_NEOPIXEL` |
 | `BTN_ZONE_STEP_MS` | `1500` | beze změny | Délka jedné zóny tlačítka v ms; jen při `BOARD_VERSION >= 41` |
 | `BTN_ALT_MS` | `250` | beze změny | Rychlost střídání barev u dvoubarevných zón (ms) |
+| `TRANSPORT_WAIT_SEC` | `600` | `600` | Přenos ven: jak dlouho stanice neměří a neodesílá (s) |
+| `TRANSPORT_BLINK_SEC` | `2` | beze změny | Přenos ven: jak často při čekání blikne modrá LED (s) |
 | `TEST_MIN_BATTERY_V` | `3.80f` | beze změny | Celý test jde tlačítkem spustit jen s baterií nad touto hodnotou (V) |
 | `BTN_CONFIRM_MS` | `5000` | beze změny | Délka potvrzovacího blikání před provedením akce (ms); jen při `BOARD_VERSION >= 41` |
 
@@ -761,7 +766,7 @@ Každý server má vlastní offset — sleduje kolik záznamů přijal.
 | Server | GUID | GUID 2 | GUID 3 | Automaticky |
 |---|---|---|---|---|
 | S1 | teplota (°C) | rel. vlhkost (%) | tlak (hPa) | voltage, rssi |
-| S2 | světlo ALS | UV index | abs. vlhkost (g/m³) | voltage, rssi |
+| S2 | světlo ALS (surové) | UV (surové) | abs. vlhkost (g/m³) | voltage, rssi |
 | S3 | PCB teplota (°C) | výpadky napájení | délka runu (s) | voltage, rssi |
 
 ### Odolnost vůči výpadku jednoho serveru
@@ -849,11 +854,12 @@ wakeup
    │   ├─ VSENSOR ON, IO5 HIGH → přeskoč (VSENSOR zůstane pro senzory)
    │   ├─ IO5 LOW → zobraz zónu barvou LED, čekej na uvolnění
    │   │   barvy a časy zón viz sekce 14 (krok BTN_ZONE_STEP_MS)
-   │   ├─ zóna 0 nebo 11 (zelená), 3–6 (rezerva) → bez akce
-   │   └─ zóna 1, 2, 7–10 → potvrzovací blikání 5s; stisk = zrušení, timeout = akce + restart
+   │   ├─ zóna 0 nebo 11 (zelená), 4–6 (rezerva) → bez akce
+   │   └─ zóna 1–3, 7–10 → potvrzovací blikání 5s; stisk = zrušení, timeout = akce + restart
    ├─ I2C power ON, Wire.begin
    ├─ Detekce výpadku napájení (rtcMagic)
-   │   └─ výpadek: reset RTC proměnných, načti nvsCount z NVS
+   │   ├─ výpadek: reset RTC proměnných, načti nvsCount z NVS
+   │   └─ probíhá přenos ven → transportWait(): 10 min modré blikání, pak restart
    ├─ bootCount++, TZ nastavit
    ├─ [Záhlaví] Boot #, RTC count, NVS count, čas
    │
@@ -924,6 +930,7 @@ klíč "cnt"   → uint8_t  — počet uložených záznamů
 klíč "buf"   → bytes    — nvsCount × sizeof(Measurement)
 klíč "ploss" → uint8_t  — počítadlo výpadků napájení (persistentní)
 klíč "testmode" → bool  — testovací režim zapnutý tlačítkem (persistentní)
+klíč "btnact" → uint8_t  — akce z tlačítka, smaže se po provedení; přenos ven až po skončení čekání
 ```
 
 Data se načítají **lazy** — jen při `flashAppend()` nebo `sendBuffered()`.
@@ -961,7 +968,7 @@ firmware automaticky aktivuje tlačítko (IO5) a LED (IO9). Při bootu stiskni t
 | 0–1,5 s | zelená | normální boot — žádná akce |
 | 1,5–3 s | růžová | zapnutí / vypnutí testovacího režimu |
 | 3–4,5 s | modrá + červená | **celý test**, asi 30 minut (jen v testovacím režimu a s baterií nad 3,80 V) |
-| 4,5–6 s | zelená + bílá | rezerva — zatím bez funkce |
+| 4,5–6 s | zelená + bílá | [**přenos ven**](#přenos-ven) — ostrý režim, vynulování počítadel a neodeslaných dat, 10 minut čekání |
 | 6–7,5 s | růžová + cyan | rezerva — zatím bez funkce |
 | 7,5–9 s | červená + bílá | rezerva — zatím bez funkce |
 | 9–10,5 s | modrá + zelená | rezerva — zatím bez funkce |
@@ -999,12 +1006,28 @@ Když se test spustit nesmí, nic se nesmaže a stanice pokračuje v normálním
 
 Firmware nepozná, jestli je deska napájená z USB, takže napětí kontroluje vždy, i když je připojená k PC.
 
+### Přenos ven
+
+Zelenobílá zóna připraví stanici na přenesení ven, aby se neodeslala data z tepla domova. Po potvrzení:
+
+1. Zapne se **ostrý režim** (testovací režim se vypne).
+2. Smažou se všechna neodeslaná data (RTC i NVS) a vynuluje se počet bootů i počítadlo výpadků napájení.
+   Uložená WiFi zůstane.
+3. Deska se restartuje a **10 minut** neměří ani neodesílá. Každé 2 s krátce blikne **modrá** LED.
+4. Pak se sama restartuje a začne běžný provoz od bootu č. 1, první měření jde na ostré servery.
+
+- RESET nebo odpojení baterie během čekání spustí celých 10 minut znovu. Baterii tak můžeš při skládání odpojit.
+  Takové odpojení se nezapočítá do výpadků napájení.
+- Dobu čekání mění `TRANSPORT_WAIT_SEC` v `config.h`. Když se stanice venku nestihne vychladit, první hodnoty
+  teploty budou vyšší; pak dobu prodluž.
+- Se zapnutým přepínačem `TEST_MODE` v `FW_experimental.ino` jdou data dál na testovací servery.
+
 ### Testovací režim
 
 Růžová zóna přepíná odesílání mezi ostrými a testovacími URL ze `secrets.h`. Po potvrzení LED
 2 s svítí: **růžová** = testovací režim zapnut, **zelená** = vypnut (ostrá data).
 
-- Nastavení je v NVS — přežije restart i odpojení baterie. Vypne se stejnou zónou nebo úplným factory resetem (červená). Factory reset bez WiFi (bílá) režim nemění.
+- Nastavení je v NVS — přežije restart i odpojení baterie. Vypne se stejnou zónou, úplným factory resetem (červená) nebo přenosem ven (zelená + bílá). Factory reset bez WiFi (bílá) režim nemění.
 - Neodeslané hodinové průměry ostrých dat v NVS počkají a odešlou se po návratu do ostrého režimu.
 - Při testování se do NVS nic neukládá — při výpadku WiFi delším než ~7 h se nejstarší testovací data zahodí.
 - Přepnutí restartuje desku, takže se ztratí neodeslaná data v RTC RAM (stejně jako u ostatních akcí).
@@ -1018,9 +1041,10 @@ Co udělají ostatní akce s testovacím režimem a s neodeslanými daty v NVS:
 | cyan — smazání bufferů | beze změny | **smažou se** |
 | bílá — factory reset bez WiFi | beze změny | **smažou se** |
 | modrá + červená — celý test | beze změny (musí být zapnutý) | zůstanou |
+| zelená + bílá — přenos ven | **vypne se** | **smažou se** |
 | červená — factory reset úplný | **vypne se** | **smažou se** |
 
-> **Pozor:** Cyan, bílá a červená mažou všechna neodeslaná data. V testovacím režimu tak smažou i ostrá data,
+> **Pozor:** Cyan, bílá, červená a přenos ven (zelená + bílá) mažou všechna neodeslaná data. V testovacím režimu tak smažou i ostrá data,
 > která v NVS čekají na návrat do ostrého režimu. Chceš-li o ně nepřijít, nejdřív testovací režim vypni
 > a nech stanici data odeslat.
 
@@ -1132,9 +1156,9 @@ vyčistí sám bez zásahu uživatele.
 | ESP32-C3 (LaskaKit Meteo Mini) | MCU, WiFi | — |
 | SHT40 | teplota, relativní vlhkost | 0x44 |
 | BME280 | atmosferický tlak | 0x77 |
-| LTR390 | UV index, světlo (ALS) | 0x53 |
+| LTR390 | světlo (ALS) a UV záření, surové hodnoty | 0x53 |
 | LiPol 900 mAh (původní) / cca 3000 mAh (teď osazená) | napájení | — |
-| Solární panel 5V/4W | dobíjení přes TP4056 | — |
+| Solární panel 5V/4W | dobíjení přes BQ24074 na desce v4.1 (výchozí proud 0,5 A podle [LaskaKitu](https://github.com/LaskaKit/Meteo_Mini)) | — |
 
 ### Piny
 
@@ -1202,8 +1226,8 @@ Zápisy: ~1×/hodinu → opotřebení zanedbatelné (wear-leveling)
 | `relHumidity` | `float` | 4 B | % RH (-1 = nedostupný) |
 | `pressure` | `float` | 4 B | hPa (-1 = nedostupný) |
 | `absHumidity` | `float` | 4 B | g/m³ (-1 = nedostupný) |
-| `als` | `float` | 4 B | Světlo (-1 = nedostupný) |
-| `uvs` | `float` | 4 B | UV index (-1 = nedostupný) |
+| `als` | `float` | 4 B | Světlo, surová hodnota LTR390 (-1 = nedostupný) |
+| `uvs` | `float` | 4 B | UV, surová hodnota LTR390 (-1 = nedostupný) |
 | `batVoltage` | `float` | 4 B | V |
 | `pcbTemp` | `float` | 4 B | °C — interní teplota ESP32 (-100 = nedostupný) |
 
@@ -1298,7 +1322,7 @@ Je to platná nula: odešle se na TMEP a počítá se do průměrů. „Nedostup
 jen pro chybu čidla. Měření je pak o 0,6 s kratší.
 
 Práh je ve stejných jednotkách jako „Světlo ALS“ na TMEP. Bez krytu nad čidlem odpovídá 500 asi 50 lx.
-Když kryt hodně stíní, porovnej na TMEP, při jakém ALS se UV index začíná zvedat od nuly, a práh nastav níž.
+Když kryt hodně stíní, porovnej na TMEP, při jakém ALS se hodnota UV začíná zvedat od nuly, a práh nastav níž.
 
 ### Kratší čas na síti
 

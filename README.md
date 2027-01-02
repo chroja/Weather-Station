@@ -21,7 +21,7 @@ Použité moduly od LaskaKit:
 - **[LaskaKit Meteo Mini](https://www.laskakit.cz/laskakit-meteo-mini/?variantId=10473)** — samotná deska (ESP32-C3, solární nabíjení, LiPol)
 - **[SHT40](https://www.laskakit.cz/laskakit-sht40-senzor-teploty-a-vlhkosti-vzduchu/)** — senzor teploty a relativní vlhkosti
 - **[BME280](https://www.laskakit.cz/arduino-senzor-tlaku--teploty-a-vlhkosti-bme280/)** — senzor atmosferického tlaku
-- **[LTR390](https://www.laskakit.cz/laskakit-ltr390-uv-senzor/)** — UV index a ambient light senzor
+- **[LTR390](https://www.laskakit.cz/laskakit-ltr390-uv-senzor/)** — senzor UV záření a okolního světla
 - **[μŠup / JST SH 4-pin kabel](https://www.laskakit.cz/--sup--stemma-qt--qwiic-jst-sh-4-pin-kabel-5cm/)** — propojení senzorů přes I2C (dostupný v různých délkách)
 
 ### 🌤️ [TMEP.cz](https://tmep.cz)
@@ -49,7 +49,7 @@ TMEP.cz je to nejlepší místo, které jsem našel. Díky!
 | ESP32-C3 (LaskaKit Meteo Mini) | MCU, WiFi | — |
 | SHT40 | teplota, relativní vlhkost | 0x44 |
 | BME280 | atmosferický tlak | 0x77 |
-| LTR390 | UV index, světlo (ALS) | 0x53 |
+| LTR390 | světlo (ALS) a UV záření, surové hodnoty | 0x53 |
 | LiPol 900 mAh (původní) / cca 3000 mAh (teď osazená) | napájení | — |
 | Solární panel 5V/4W | dobíjení | — |
 
@@ -66,6 +66,7 @@ Weather-Station/
 │   ├── secrets.h.example ← šablona pro secrets.h
 │   └── README.md         ← detailní dokumentace firmwaru
 ├── FW_old/               ← původní referenční firmware (neupravovat)
+├── LICENSE               ← licence (CC BY-NC-SA 4.0)
 ├── TODO.md               ← plán vývoje
 └── README.md             ← tento soubor
 ```
@@ -80,7 +81,7 @@ Weather-Station/
 - **Deep sleep** — průměrná spotřeba podle výpočtu asi 6 mA při odesílání každou minutu a asi 1,8 mA
   při odesílání po 30 min (není změřeno, viz [sekce 18](FW_experimental/README.md#18-šetření-baterie))
 - **Odesílání podle napětí baterie** — měří se každou minutu, při nižším napětí se odesílá méně často (až po 30 min)
-- **Menu na tlačítku s barevnou LED** (deska v4.1+) — testovací režim, celý test desky a resety
+- **Menu na tlačítku s barevnou LED** (deska v4.1+) — testovací režim, celý test desky, přenos ven a resety
   ([sekce 14](FW_experimental/README.md#14-boot-tlačítko-pouze-v41))
 - **Celý test na desce** — asi 30 minut, simuluje vybíjení baterie a výpadek WiFi a na konci vypíše tabulku
   ([výsledky](FW_experimental/README.md#43-přepínače-v-fw_experimentalino))
@@ -96,3 +97,16 @@ instalace Arduino IDE, nastavení TMEP.cz, konfigurace, kalibrace baterie, debug
 ## Plán vývoje
 
 Viz [TODO.md](TODO.md).
+
+## Licence
+
+© 2026 Jan Chromec (chroja)
+
+Projekt je pod licencí [Creative Commons BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/deed.cs),
+úplné znění je v souboru [LICENSE](LICENSE). Stručně: můžeš ho používat, upravovat a sdílet, když uvedeš autora
+a vyznačíš své změny, nepoužiješ ho komerčně a upravenou verzi zveřejníš pod stejnou licencí.
+
+Výchozím bodem byl ukázkový firmware [LaskaKit Weather Station Mini](https://github.com/LaskaKit/Weather_Station_Mini)
+od [LaskaKitu](https://www.laskakit.cz), který je pod stejnou licencí. Od té doby je kód z velké části přepsaný a rozšířený.
+
+Použité knihovny mají vlastní licence.
