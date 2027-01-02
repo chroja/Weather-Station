@@ -1,6 +1,6 @@
 # FW_experimental — Experimentální firmware pro LaskaKit Meteo Mini
 
-Rozšířená verze produkčního firmwaru (`FW/weather_mini.ino`) s podporou
+Rozšířená verze staršího firmwaru (`FW_old/weather_mini.ino`) s podporou
 dvouúrovňového offline bufferu (RTC RAM + NVS flash), per-server odesílání
 a víceúrovňového debugování.
 
@@ -17,7 +17,7 @@ hodinové záznamy z NVS, pak aktuální data z RTC.
 
 1. [Požadavky](#1-požadavky)
 2. [Nastavení Arduino IDE](#2-nastavení-arduino-ide)
-3. [Nastavení TMEP.cz](#3-nastavení-tmepCz)
+3. [Nastavení TMEP.cz](#3-nastavení-tmepcz)
 4. [Konfigurace firmwaru](#4-konfigurace-firmwaru)
 5. [Nahrání firmwaru](#5-nahrání-firmwaru)
 6. [První spuštění — nastavení WiFi](#6-první-spuštění--nastavení-wifi)
@@ -165,7 +165,7 @@ URL senzorů jsou uloženy v souboru `secrets.h`, který **není součástí rep
 cp secrets.h.example secrets.h
 ```
 
-Pak otevři `secrets.h` a vyplň:
+Pak otevři `secrets.h` a vyplň **oba bloky**, testovací i ostré adresy. Firmware je zná zároveň a za běhu mezi nimi přepíná:
 
 ```cpp
 #ifdef TEST_MODE
@@ -188,11 +188,11 @@ const char serverName3[] = "https://xxxxxx-yyyyyy.tmep.cz";  // diagnostika (pcb
 
 ### 4.3 Přepínače v `FW_experimental.ino`
 
-Na začátku souboru jsou přepínače:
+Na začátku souboru jsou přepínače, oba jsou ve výchozím stavu vypnuté:
 
 ```cpp
-#define TEST_MODE
-// #define CLEAR_BUFFERS
+//#define TEST_MODE
+//#define CLEAR_BUFFERS
 ```
 
 Testovací přepínače jsou v `test.h` (odkomentuj tam):
@@ -449,7 +449,8 @@ výpadek při téměř prázdné baterii a spotřebu. Jestli jsou řádky vidět
 > **Spotřeba při výpadku:** dokud WiFi nejde, stanice s plnou baterií zkouší připojení při každém měření a čeká až
 > 10 s (`WIFI_TIMEOUT_SEC`). Je tak vzhůru asi třikrát déle než běžně.
 
-> Pro první testování nech `TEST_MODE` zapnutý. Pro produkci zakomentuj: `// #define TEST_MODE`
+> Pro první testování zapni na desce v4.1+ testovací režim tlačítkem (růžová zóna, [sekce 14](#testovací-režim)), `TEST_MODE` nech vypnutý.
+> Na v3.5/v3.6 bez tlačítka odkomentuj `#define TEST_MODE` a pro ostrý provoz ho zase zakomentuj.
 
 > **CLEAR_BUFFERS** je jednorázové — po nahrání hned zakomentuj a nahraj znovu bez něj. Viz [sekce 15 — Stará data v NVS blokují odesílání](#stará-data-v-nvs-blokují-odesílání).
 
@@ -457,7 +458,8 @@ výpadek při téměř prázdné baterii a spotřebu. Jestli jsou řádky vidět
 
 | Konstanta | Výchozí | Doporučení pro produkci | Popis |
 |---|---|---|---|
-| `SLEEP_SEC` | `15` | `60` | Perioda měření v sekundách |
+| `SLEEP_SEC` | `60` | `60` | Perioda měření v sekundách |
+| `BOOT_OVERHEAD_MS` | `60` | beze změny | Start čipu, o který se zkracuje spánek, aby perioda seděla (ms) |
 | `SLEEP_MIN_SEC` | `30` | `30` | Minimální spánek při překročení SLEEP_SEC |
 | `SENSOR_POWER_UP_MS` | `10` | beze změny | Čekání po zapnutí napájení čidel |
 | `PORTAL_SSID` | `"MeteoMini"` | dle libosti | Název sítě pro první nastavení WiFi ([sekce 6](#6-první-spuštění--nastavení-wifi)) |
@@ -492,7 +494,7 @@ výpadek při téměř prázdné baterii a spotřebu. Jestli jsou řádky vidět
 | `TEST_MIN_BATTERY_V` | `3.80f` | beze změny | Celý test jde tlačítkem spustit jen s baterií nad touto hodnotou (V) |
 | `BTN_CONFIRM_MS` | `5000` | beze změny | Délka potvrzovacího blikání před provedením akce (ms); jen při `BOARD_VERSION >= 41` |
 
-> **SLEEP_SEC = 15** je jen pro testování — baterie by nevydržela. Pro venkovní provoz nastav **60** (1 měření/min).
+> Kratší `SLEEP_SEC` (třeba 15) je jen pro testování, baterie by nevydržela. Pro venkovní provoz nech **60** (1 měření/min).
 
 ---
 
@@ -509,24 +511,29 @@ výpadek při téměř prázdné baterii a spotřebu. Jestli jsou řádky vidět
 
 ## 6. První spuštění — nastavení WiFi
 
-Po prvním nahrání (nebo po resetu RTC RAM) se spustí **WiFiManager konfigurační portál**.
+WiFi se nastavuje přes **konfigurační portál** (knihovna WiFiManager): stanice vytvoří vlastní síť, ve které zadáš údaje ke své WiFi.
+
+> **Na nové desce se portál sám neotevře.** Po nahrání, RESETu i připojení baterie firmware předpokládá, že je WiFi už uložená.
+> Když není, v logu je `TIMEOUT` a měření se zahodí. Portál otevřeš na v4.1+ **modrou zónou** tlačítka (10,5–12 s),
+> na v3.5/v3.6 dočasnou úpravou kódu. Obojí popisuje [sekce 9.3](#93-reset-wifi-konfigurace-volitelné).
 
 ### Postup
 
-1. Na telefonu nebo počítači otevři seznam WiFi sítí
+1. Otevři portál (viz výše) a na telefonu nebo počítači otevři seznam WiFi sítí
 2. Připoj se na síť **`MeteoMini`** (heslo: `mojestanice`)
 3. Automaticky se otevře konfigurační stránka (nebo přejdi na `192.168.4.1`)
 4. Klikni na **Configure WiFi**
 5. Vyber svou WiFi síť a zadej heslo
-6. Klikni na **Save** — deska se restartuje a připojí
+6. Klikni na **Save** — stanice se připojí a pokračuje v měření
 
-> Portál je aktivní **180 sekund**. Pokud se nikdo nepřipojí, deska přejde do deep sleep a zkusí to příští boot.
+> Portál je aktivní **180 sekund**. Pokud se nikdo nepřipojí, deska přejde do deep sleep a po probuzení ho otevře znovu.
+> Po RESETu nebo odpojení baterie už ne, pak ho otevři znovu tlačítkem.
 
 > Název sítě, heslo a dobu čekání změníš v `config.h` (`PORTAL_SSID`, `PORTAL_PASSWORD`, `PORTAL_TIMEOUT_SEC`). Heslo musí mít 8 až 63 znaků.
 >
 > **Změna 2. 1. 2027:** starší firmware vytvářel síť `LaskaKitMeteo` s heslem `meteostation`. Už nastavené stanice se změna netýká, domácí WiFi zůstává uložená.
 
-> WiFi přihlašovací údaje jsou uloženy trvalá flash paměť — po výpadku napájení se obnoví automaticky.
+> WiFi přihlašovací údaje jsou uložené v trvalé flash paměti — po výpadku napájení se obnoví automaticky.
 
 ---
 
@@ -541,29 +548,33 @@ Po bootu uvidíš (při `DEBUG_LEVEL=2`):
 ```
 ╔══════════════════════════════════════╗
 ║  Meteo Mini [EXPERIMENT+TEST]        ║
-║  Boot #1                             ║
-║  RTC:   0/112   NVS:   0/150         ║
+║  Boot #1      Reset: power-on       ║
+║  RTC:   0/112   NVS:   0/150          ║
 ║  Čas:  nesynchronizováno             ║
+║  [!] VÝPADEK NAPÁJENÍ — RTC resetován ║
 ╚══════════════════════════════════════╝
 
-[Konfigurace] TESTOVACÍ (TEST_MODE)
+[Konfigurace] TESTOVACÍ servery
   S1 → xxxxxx-xxxxxx.tmep.cz
   S2 → yyyyyy-yyyyyy.tmep.cz
   S3 → zzzzzz-zzzzzz.tmep.cz
 
 [Měření]
   Baterie: 2240 mV → 4.000 V
+  ESP32 PCB: 24.3°C
   SHT40:  T=22.45°C  RH=58.32%  AH=11.40 g/m³
+  Odesílání: L0, každé 1. měření  (vyhlazené napětí 4.000 V)
   BME280: P=1003.21 hPa
   LTR390: ALS... 1024.00
   LTR390: UVS... 12.00
   Senzory: SHT40:OK  BME280:OK  LTR390:OK
 
 [WiFi]
+  WiFi OK  (kanál 6, 1850 ms od zapnutí)
   MojeWifi  RSSI:-58  IP:192.168.1.105
 
 [NTP]
-  NTP..... OK: 2026-03-01 14:23:05
+  NTP OK: 2026-03-01 14:23:05  (85 ms)
 
 [Buffer]
   RTC: 1/112  [1×1m  0×10m]
@@ -572,18 +583,27 @@ Po bootu uvidíš (při `DEBUG_LEVEL=2`):
   Sent NVS: S1:0 S2:0 S3:0
 
 [Odesílání]
-  [NVS hodinové průměry] 0 záznamů — nic k odeslání
-  [RTC] Fronta: 1/112  [1×1m 0×10m]  čeká: 1
-  [S1 teplota/vlhkost/tlak] 1 řádků → https://xxxxxx-yyyyyy.tmep.cz
-    → HTTP 200 OK  (834 ms, nové spojení)
-  [S2 světlo/UV/abs.vlhkost] 1 řádků → https://...
-    → HTTP 200 OK  (212 ms, stejné spojení)
-  [S3 baterie] 1 řádků → https://...
-    → HTTP 200 OK  (198 ms, stejné spojení)
-  Uvolněno 1 odeslaných slotů, zbývá 0
+[RTC fronta] 1/112  [1×1m 0×10m]  (S1:0 S2:0 S3:0 | čeká: 1)
+    [T0] 2026-03-01 14:23:05  T=22.4°C  RH=58.3%  P=1003.2 hPa  PCB=24.3°C  BAT=4.000V
 
-[Spánek] běh:6823 ms → spánek:8177 ms
+  [S1 T+RH+P] 1 řádků → https://xxxxxx-xxxxxx.tmep.cz
+    → HTTP 200 OK  (834 ms, nové spojení)
+  [S1 T+RH+P] vše odesláno
+  [S2 ALS+UV+AH] 1 řádků → https://yyyyyy-yyyyyy.tmep.cz
+    → HTTP 200 OK  (212 ms, stejné spojení)
+  [S2 ALS+UV+AH] vše odesláno
+  [S3 diagnostika] 1 řádků → https://zzzzzz-zzzzzz.tmep.cz
+    → HTTP 200 OK  (198 ms, stejné spojení)
+  [S3 diagnostika] vše odesláno
+  [RTC] Uvolněno 1 slotů, zbývá 0
+
+[Časy] měření 1080 ms | čekání na síť 1240 ms | odeslání 1250 ms | vypnutí WiFi 20 ms
+
+[Spánek] běh:3590 ms → spánek:56350 ms
 ```
+
+Čísla jsou jen ukázka. Řádek `VÝPADEK NAPÁJENÍ` je po nahrání, RESETu i připojení baterie v pořádku, po probuzení ze spánku tam není.
+V ostrém režimu je v záhlaví jen `Meteo Mini [EXPERIMENT]` a pod ním `[Konfigurace] ostrá data`.
 
 ### 7.2 Co zkontrolovat
 
@@ -594,7 +614,7 @@ Po bootu uvidíš (při `DEBUG_LEVEL=2`):
 | `WiFi OK` + IP adresa | WiFi připojeno |
 | `WiFi TIMEOUT` | Špatné heslo nebo slabý signál |
 | `HTTP 200 OK` | Data úspěšně odeslána na TMEP |
-| `HTTP 400` | Špatný formát URL nebo dat — zkontroluj URL v config.h |
+| `HTTP 400` | Špatný formát URL nebo dat — zkontroluj URL v `secrets.h` |
 | `HTTP -1` | Nelze se připojit — zkontroluj URL (https://, bez lomítka na konci) |
 
 ### 7.3 Ověřit data na TMEP.cz
@@ -633,17 +653,18 @@ ADC na ESP32-C3 není přesné — před nasazením změř skutečné napětí b
 
 Až firmware funguje správně s testovacími URL, přejdi na produkci:
 
-### 9.1 Změny v `FW_experimental.ino`
+### 9.1 Přepnout na ostré servery
+
+- **Deska v4.1+:** tlačítkem. [Přenos ven](#přenos-ven) (zelená + bílá, 4,5–6 s) zapne ostrý režim, začne počítat od nuly
+  a dá ti 10 minut na odnesení stanice. Chceš-li jen přepnout servery, použij růžovou zónu (1,5–3 s).
+- **Deska v3.5/v3.6:** v `FW_experimental.ino` zakomentuj `#define TEST_MODE` a nahraj.
+
+Na obou deskách musí být `TEST_MODE` v kódu zakomentovaný, jinak jdou data vždy na testovací servery.
+
+### 9.2 Zkontrolovat `config.h`
 
 ```cpp
-// Zakomentuj TEST_MODE:
-// #define TEST_MODE
-```
-
-### 9.2 Změny v `config.h`
-
-```cpp
-#define SLEEP_SEC   60   // 1 měření za minutu místo 15s
+#define SLEEP_SEC   60   // 1 měření za minutu (výchozí)
 ```
 
 > `DEBUG_LEVEL` není nutné měnit — při odpojení USB se automaticky přepne na `0` (viz sekce 12).
@@ -661,12 +682,12 @@ Pokud chceš smazat uloženou WiFi síť (např. při přesunu na jiné místo):
 Viz [sekce 14 — Boot tlačítko](#14-boot-tlačítko-pouze-v41).
 
 **Na v3.5/v3.6** (bez tlačítka) je nutné přenahrát firmware s dočasnou změnou:
-- Přidej do `setup()` před `connectWiFi()` řádek:
+- Přidej do `setup()` hned za řádek `bootCount++;`:
   ```cpp
-  WiFiManager wm; wm.resetSettings();
+  if (bootCount == 1) { WiFiManager wm; wm.resetSettings(); wifiConfigured = false; }
   ```
-- Nahraj, spustí se portál, nastav novou síť
-- Odstraň řádek a nahraj znovu
+- Nahraj, spustí se portál `MeteoMini`, nastav novou síť
+- Odstraň řádek a nahraj znovu, jinak se WiFi smaže při každém RESETu
 
 ---
 
@@ -812,6 +833,9 @@ debugLevel = Serial ? DEBUG_LEVEL : 0;
 - **USB kabel připojen** → použije se `DEBUG_LEVEL` z `config.h`
 - **USB kabel odpojen** → `debugLevel = 0` (ticho, šetří čas a energii)
 
+> Platí s nastavením **USB CDC On Boot = Enabled**. Když je vypnuté a výpis jde přes převodník na sériové lince,
+> firmware kabel nepozná a `DEBUG_LEVEL` platí vždy.
+
 ### Úrovně
 
 | Level | Co uvidíš |
@@ -827,16 +851,21 @@ debugLevel = Serial ? DEBUG_LEVEL : 0;
 
 ```
 ╔══════════════════════════════════════╗
-║  Meteo Mini [EXPERIMENT+TEST]        ║  ← TEST_MODE je zapnutý
-║  Boot #42                            ║  ← 42. probuzení od posledního výpadku
-║  RTC:  87/112   NVS:  23/150         ║  ← RTC buffer + NVS flash
-║  Čas:  2026-03-01 14:23:05           ║  ← odhadnutý lokální čas
+║  Meteo Mini [EXPERIMENT+TEST]        ║  ← testovací režim je zapnutý
+║  Boot #42     Reset: sleep          ║   ← 42. probuzení, důvod startu: spánek
+║  RTC:  87/112   NVS:  23/150          ║    ← RTC buffer + NVS flash
+║  Čas:  2026-03-01 14:23:05           ║  ← lokální čas
 ╚══════════════════════════════════════╝
 ```
 
 Pokud nastane výpadek napájení, přibyde řádek:
 ```
 ║  [!] VÝPADEK NAPÁJENÍ — RTC resetován ║
+```
+
+Po akci tlačítka je tam místo něj její název, například:
+```
+║  [Button] přenos ven (odvolán)       ║
 ```
 
 ### Vysvětlení výstupu bufferu
@@ -869,7 +898,8 @@ wakeup
    ├─ sensorsPowerOn() — I2C power ON, Wire.begin
    ├─ Detekce výpadku napájení (rtcMagic)
    │   ├─ výpadek: reset RTC proměnných, načti nvsCount z NVS
-   │   └─ probíhá přenos ven → transportWait(): 10 min modré blikání, pak restart
+   │   └─ probíhá přenos ven → transportWait(): 10 min modré blikání, pak restart;
+   │       podržení tlačítka → odvolat, testovací režim, restart
    ├─ bootCount++, TZ nastavit
    ├─ [Záhlaví] Boot #, RTC count, NVS count, čas
    │
@@ -912,7 +942,7 @@ Veškerá logika je v `setup()`. `loop()` je prázdný — po `esp_deep_sleep_st
 
 ```cpp
 RTC_DATA_ATTR uint32_t    rtcMagic;        // detekce výpadku napájení
-RTC_DATA_ATTR uint8_t     bufferCount;     // počet záznamů v RTC bufferu
+RTC_DATA_ATTR uint16_t    bufferCount;     // počet záznamů v RTC bufferu
 RTC_DATA_ATTR uint32_t    bootCount;       // čítač probuzení
 RTC_DATA_ATTR uint32_t    lastNTPTime;     // Unix timestamp posledního NTP syncu
 RTC_DATA_ATTR uint8_t     ntpSkipBoots;    // po neúspěšném NTP: kolik připojení ještě nezkoušet
@@ -924,8 +954,9 @@ RTC_DATA_ATTR bool        wifiConfigured;  // příznak prvního WiFi nastavení
 RTC_DATA_ATTR uint8_t     s1Sent, s2Sent, s3Sent;         // per-server offsety (RTC)
 RTC_DATA_ATTR uint8_t     nvs1Sent, nvs2Sent, nvs3Sent;   // per-server offsety (NVS)
 RTC_DATA_ATTR uint8_t     nvsCount;        // cache počtu NVS záznamů
-RTC_DATA_ATTR uint8_t     lastRunDuration; // délka předchozího cyklu v s (uložena před spánkem)
+RTC_DATA_ATTR uint8_t     lastRunDuration; // délka předchozího cyklu, kódovaná (viz sekce 17)
 RTC_DATA_ATTR uint8_t     powerLossCnt;    // počet výpadků napájení (z NVS)
+RTC_DATA_ATTR bool        testMode;        // testovací režim (z NVS)
 RTC_DATA_ATTR uint8_t     s1Fail, s2Fail, s3Fail;
 RTC_DATA_ATTR int16_t     s1LastCode, s2LastCode, s3LastCode;
 RTC_DATA_ATTR Measurement buffer[BUFFER_MAX];  // 112 × 40 B = 4 480 B
@@ -1028,6 +1059,7 @@ Zelenobílá zóna připraví stanici na přenesení ven, aby se neodeslala data
 
 - RESET nebo odpojení baterie během čekání spustí celých 10 minut znovu. Baterii tak můžeš při skládání odpojit.
   Takové odpojení se nezapočítá do výpadků napájení.
+- Režim je vyzkoušený na desce (2. 1. 2027).
 - Dobu čekání mění `TRANSPORT_WAIT_SEC` v `config.h`. Když se stanice venku nestihne vychladit, první hodnoty
   teploty budou vyšší; pak dobu prodluž.
 - Se zapnutým přepínačem `TEST_MODE` v `FW_experimental.ino` jdou data dál na testovací servery.
@@ -1041,6 +1073,7 @@ růžovou zónou nebo novým přenosem ven.
 - Když tlačítko pustíš dřív, čekání pokračuje.
 - Samotný RESET režim neodvolá. Čip ESP32-C3 ho nerozezná od připojení baterie, a to má čekání spustit znovu.
 - Stejně čekání ukončí i RESET a růžová zóna: taky zapne testovací režim.
+- Odvolání zatím není potvrzené na desce.
 
 ### Testovací režim
 
@@ -1080,7 +1113,7 @@ Co udělají ostatní akce s testovacím režimem a s neodeslanými daty v NVS:
 ```
 
 > Pro v4.1+ nastav `#define BOARD_VERSION 41` v `config.h` — `HAS_BUTTON` a `HAS_NEOPIXEL` se aktivují automaticky.
-> Na starších deskách nechej výchozí `BOARD_VERSION 35` (nebo odpovídající verzi).
+> Na starších deskách (v3.5/v3.6) nastav `BOARD_VERSION 35`, výchozí je `41`.
 
 ---
 
@@ -1096,12 +1129,17 @@ Co udělají ostatní akce s testovacím režimem a s neodeslanými daty v NVS:
 
 ### WiFi se stále připojuje přes portál
 
-Příznak `wifiConfigured` se uložil jako `false` — může nastat po výpadku napájení.
-Portál se spustí jen jednou, pak si zapamatuje. Nastav WiFi znovu přes portál.
+Po resetu WiFi (modrá nebo červená zóna) se portál otevírá při každém probuzení, dokud v něm nenastavíš síť.
+Pak si ji stanice zapamatuje.
+
+### Portál se neotevře, v logu je `TIMEOUT`
+
+Na desce není uložená žádná WiFi, nebo síť není v dosahu. Na nové desce je to normální: otevři portál
+modrou zónou tlačítka ([sekce 6](#6-první-spuštění--nastavení-wifi)).
 
 ### HTTP 400 Bad Request
 
-- Zkontroluj URL v `config.h` — nesmí mít `/index.php` ani jiné přípony
+- Zkontroluj URL v `secrets.h` — nesmí mít `/index.php` ani jiné přípony
 - URL musí začínat `https://` a nesmí mít lomítko na konci: `https://xxxxxx-yyyyyy.tmep.cz`
 - Ověř, že senzor na TMEP.cz existuje a je aktivní
 
@@ -1153,7 +1191,7 @@ vyčistí sám bez zásahu uživatele.
 **Ruční okamžité smazání:** Pokud chceš zahodit vše najednou:
 1. V `FW_experimental.ino` odkomentuj: `#define CLEAR_BUFFERS`
 2. Nahraj firmware
-3. Záhlaví vypíše: `[CLEAR_BUFFERS] RTC buffer + NVS smazány. Zakomentuj CLEAR_BUFFERS a nahraj znovu.`
+3. Před záhlavím se vypíše: `[clearAllBuffers] RTC buffer + NVS smazány.`
 4. Zakomentuj `CLEAR_BUFFERS` zpět a nahraj znovu
 
 > **Pozor:** `CLEAR_BUFFERS` smaže i legitimní neodeslaná data — použij jen když si jistý, že buffer
@@ -1229,7 +1267,7 @@ Volné:                 3 652 B
 **NVS flash** (přežije výpadek napájení):
 ```
 nvsLocalBuf (150 × 40 B):  6 000 B   ← statická globální proměnná, načtena lazy
-NVS klíče: "cnt" + "buf"              ← namespace "meteo" v Preferences
+NVS klíče: viz sekce 13                ← namespace "meteo" v Preferences
 Zápisy: ~1×/hodinu → opotřebení zanedbatelné (wear-leveling)
 ```
 

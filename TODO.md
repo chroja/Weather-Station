@@ -1,11 +1,11 @@
-# TODO — LaskaKit Meteo Mini
+# TODO — Meteo Mini
 
 ## Hotovo
 - [x] Refaktoring původního kódu (globální proměnné → lokální, čistší struktura)
 - [x] SHT40 pro teplotu + vlhkost (BME280 jen pro tlak)
 - [x] `analogReadMilliVolts()` pro přesnější napětí baterie
 - [x] Rychlé WiFi připojení bez blokujícího portálu při výpadku (timeout 10 s)
-- [x] NTP → RTC RAM timestamp (bez DS3231), odhad času z boot counteru
+- [x] Čas bez DS3231 — hodiny ESP32 běží i v deep sleepu, NTP je srovná 1× za hodinu (dřív odhad z boot counteru)
 - [x] Oprava timestamp=0 po prvním NTP syncu
 - [x] Dvouúrovňový RTC buffer (tier0 1min/70 slotů + tier1 10min/42 slotů, pokrytí ~7 h)
 - [x] NVS flash buffer (tier2 hodinové průměry, 150 slotů, pokrytí ~6 dní, přežije výpadek napájení)
@@ -24,11 +24,20 @@
 - [x] **HTTP_STALE_RESPONSE automatický skip** — při HTTP 400 s odpovědí obsahující řetězec z `config.h`
   se nejstarší záznam přeskočí (`sent++`) a retry proběhne ve stejném bootu; takhle se buffer postupně
   vyčistí bez zásahu uživatele (každý server zpracovává staré záznamy nezávisle)
+- [x] **Odesílání podle napětí baterie** — tabulka `SEND_LEVELS`, při nižším napětí se odesílá méně často (až po 30 min)
+- [x] **Kratší cyklus** — WiFi se připojuje během měření, rychlé připojení (kanál + BSSID), jedno TLS spojení
+  pro všechny servery, UV se měří jen za světla
+- [x] **Časový limit na síť** — `NET_BUDGET_SEC` (45 s) pro WiFi + NTP + všechny POSTy
+- [x] **Jeden POST na server** — data z NVS i RTC najednou, po dlouhém výpadku se už nezahazují novější záznamy
+- [x] **Testovací režim za běhu** — růžová zóna tlačítka, uložený v NVS
+- [x] **Celý test na desce** — výpadek WiFi + simulace baterie + závěrečná tabulka (asi 30 min, tlačítkem nebo přepínači v `test.h`)
+- [x] **Přenos ven** — zóna tlačítka: ostré servery, vynulování, 10 min čekání; na desce vyzkoušeno.
+  Odvolání podržením tlačítka (asi 4 s) je napsané, na desce zatím nepotvrzené
 
 ---
 
 ## Firmware — opravy chyb
-- [x] **HTTP timeout** — `http.setTimeout(HTTP_TIMEOUT_SEC * 1000)` před POST; hodnota konfigurovatelná
+- [x] **HTTP timeout** — limit na spojení, TLS handshake i odpověď; hodnota konfigurovatelná
   v `config.h` jako `HTTP_TIMEOUT_SEC` (výchozí 8 s)
 
 ---
@@ -36,6 +45,8 @@
 ## Firmware — vylepšení
 
 - [ ] **Adaptivní sleep podle napětí baterie** — nízká baterie → delší spánek (méně WiFi pokusů)
+  - hotová část: při nízkém napětí se méně často odesílá (`SEND_LEVELS`)
+  - zbývá: měřit méně často, zatím se měří vždy po `SLEEP_SEC`
 - [ ] **Snížení CPU frekvence při měření** — `setCpuFrequencyMhz(80)` před senzory, úspora energie
 - [x] **Kalibrace `pcbTemp`** — `PCB_TEMP_OFFSET` v `config.h`, přičte se k `temperatureRead()`
 - [x] **Validace naměřených hodnot** — T mimo −60…85°C nebo RH > 105 % → uložit jako nedostupné
@@ -52,9 +63,11 @@
 
 ## Hardware — plánované doplnění
 
-- [x] **Button + NeoPixel (v4.1+)** — boot tlačítko IO5 s SK6812 RGBW LED na IO9; zóny 0–10s určují
-  akci (modrá=reset WiFi / cyan=smaž buffery / bílá=factory bez WiFi / červená=factory úplný);
+- [x] **Button + NeoPixel (v4.1+)** — boot tlačítko IO5 s SK6812 RGB LED na IO9; 10 zón po 1,5 s určuje akci
+  (růžová=testovací režim / modrá+červená=celý test / zelená+bílá=přenos ven / modrá=reset WiFi /
+  cyan=smaž buffery / bílá=factory bez WiFi / červená=factory úplný);
   potvrzovací blikání 5s s možností zrušení opětovným stiskem; aktivováno přes `BOARD_VERSION >= 41`
+- [ ] **Volné zóny tlačítka 4–6** — rezerva, zatím bez funkce
 - [ ] **DS18B20** — deska je připravena pro osazení čidla (PIN_1WIRE = IO10), čidlo momentálně neosazeno
 
 ---
@@ -152,7 +165,7 @@ Firmware bez `secrets.h` — binárka neobsahuje žádné privátní údaje, vš
 ## OTA update — bez fyzického přístupu
 
 Stanice je namontovaná venku bez přístupu k tlačítku ani USB.
-Klasická OTA (Arduino OTA / `httpUpdate`) vyžaduje aby zařízení zůstalo bdělé — ale při deep sleep cyklech se budí jen na ~5–10 s.
+Klasická OTA (Arduino OTA / `httpUpdate`) vyžaduje aby zařízení zůstalo bdělé — ale při deep sleep cyklech se budí jen asi na 1,5–3 s.
 
 ### Možné přístupy
 

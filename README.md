@@ -1,6 +1,6 @@
-# LaskaKit Meteo Mini — Weather Station
+# Meteo Mini — Weather Station
 
-Firmware pro vlastní meteostanici na ESP32-C3 s odesíláním dat na [TMEP.cz](https://tmep.cz).
+Firmware pro vlastní meteostanici s deskou [LaskaKit Meteo Mini](https://www.laskakit.cz/laskakit-meteo-mini/?variantId=10473) (ESP32-C3) a s odesíláním dat na [TMEP.cz](https://tmep.cz).
 Zvládne výpadek WiFi až **~7 dní** bez ztráty dat díky dvouúrovňovému offline bufferu.
 
 ---
@@ -83,6 +83,10 @@ Weather-Station/
 - **Odesílání podle napětí baterie** — měří se každou minutu, při nižším napětí se odesílá méně často (až po 30 min)
 - **Menu na tlačítku s barevnou LED** (deska v4.1+) — testovací režim, celý test desky, přenos ven a resety
   ([sekce 14](FW_experimental/README.md#14-boot-tlačítko-pouze-v41))
+- **Přenos ven** — tlačítkem zapneš ostré servery, vynuluješ data a máš 10 minut na odnesení stanice, než začne měřit.
+  Podržením tlačítka asi na 4 s se čekání odvolá a zapne se testovací režim ([popis](FW_experimental/README.md#přenos-ven))
+- **Nastavení WiFi z telefonu** — stanice vytvoří síť `MeteoMini`, ve které zadáš svou WiFi
+  ([sekce 6](FW_experimental/README.md#6-první-spuštění--nastavení-wifi))
 - **Celý test na desce** — asi 30 minut, simuluje vybíjení baterie a výpadek WiFi a na konci vypíše tabulku
   ([výsledky](FW_experimental/README.md#43-přepínače-v-fw_experimentalino))
 - **Debug levely 0–3**, automatická detekce USB připojení
@@ -92,7 +96,7 @@ Při testování vznikl i interní pomocný nástroj, který ukládá výpis ze 
 ## Rychlý start
 
 Viz [FW_experimental/README.md](FW_experimental/README.md) — kompletní návod:
-instalace Arduino IDE, nastavení TMEP.cz, konfigurace, kalibrace baterie, debug výstup.
+instalace Arduino IDE, nastavení TMEP.cz, konfigurace, první nastavení WiFi, kalibrace baterie, debug výstup.
 
 ## Plán vývoje
 
