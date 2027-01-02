@@ -1288,7 +1288,7 @@ void sleepFor(uint64_t us) {
 void setup() {
     unsigned long startMs = millis();
 
-    WiFi.mode(WIFI_OFF);   // rádio až po změření baterie a teplot
+    WiFi.mode(WIFI_OFF);   // WiFi se zapne až po změření baterie a teplot
     pinMode(PIN_ADC, INPUT);
     startSerial();
 
