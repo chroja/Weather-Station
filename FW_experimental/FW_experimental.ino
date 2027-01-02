@@ -1,5 +1,5 @@
-/* LaskaKit DIY Mini Weather Station — EXPERIMENTÁLNÍ VERZE
- * SHT40 + BME280 + LTR390 edition
+/* Meteo Mini — firmware meteostanice, EXPERIMENTÁLNÍ VERZE
+ * Čidla: SHT40 (teplota, vlhkost), BME280 (tlak), LTR390 (světlo, UV)
  *
  * EXPERIMENTÁLNÍ FUNKCE:
  *  - Dvouúrovňový buffer:
@@ -11,8 +11,8 @@
  *  - Per-server buffer tracking (každý server ví co mu bylo odesláno)
  *  - Debug levely 0-3, detekce USB připojení
  *
- * Board:   ESP32-C3 Dev Module
- * Konfigurace: config.h
+ * Deska v Arduino IDE: ESP32-C3 Dev Module
+ * Nastavení: config.h, adresy serverů: secrets.h
  */
 
 // testovací provoz
@@ -46,6 +46,7 @@
 
 // hardwarové konstanty
 #define BME280_ADDR  0x77
+#define BME_MEASURE_MS 10     // čekání na změření tlaku (ms)
 #define ADC_TO_BATV  1.7857f   // kalibrováno: 2240 mV ADC = 4.0 V
 #define RTC_MAGIC    0x4D45544AUL  // "METJ" — detekce výpadku napájení (zvýšit při změně struktury)
 
@@ -242,11 +243,12 @@ String formatTimestamp(uint32_t ts) {
 // ----------------------------------------
 // Baterie
 
+// Napětí baterie ve voltech. Na pinu je jen jeho část z děliče, zpět ho přepočítá ADC_TO_BATV
 float readBatVoltage() {
-    uint32_t mv = analogReadMilliVolts(PIN_ADC);
-    float v = (float)mv * ADC_TO_BATV / 1000.0f;
-    DLOG(2, "  Baterie: %u mV → %.3f V\n", mv, v);
-    return v;
+    const uint32_t pinMv = analogReadMilliVolts(PIN_ADC);
+    const float    volts = pinMv / 1000.0f * ADC_TO_BATV;
+    DLOG(2, "  Baterie: %u mV → %.3f V\n", pinMv, volts);
+    return volts;
 }
 
 // ----------------------------------------
@@ -265,14 +267,14 @@ void readSHT40(Measurement& m) {
          m.temperature, m.relHumidity, m.absHumidity);
 }
 
+// Z BME280 se bere jen tlak: vlhkost měří SHT40, teplotu potřebuje čidlo samo k výpočtu tlaku
 void readBME280(Measurement& m) {
-    bme.setSampling(Adafruit_BME280::MODE_FORCED,
-                    Adafruit_BME280::SAMPLING_X1,
-                    Adafruit_BME280::SAMPLING_X4,
-                    Adafruit_BME280::SAMPLING_NONE,
-                    Adafruit_BME280::FILTER_X4);
-    delay(10);
-    m.pressure = bme.readPressure() / 100.0f;
+    using Bme = Adafruit_BME280;
+    const auto tempOs = Bme::SAMPLING_X1, pressOs = Bme::SAMPLING_X4, humOs = Bme::SAMPLING_NONE;
+    bme.setSampling(Bme::MODE_FORCED, tempOs, pressOs, humOs, Bme::FILTER_X4);   // spustí jedno měření
+    delay(BME_MEASURE_MS);
+    const float pa = bme.readPressure();
+    m.pressure = pa / 100.0f;   // Pa → hPa
     DLOG(2, "  BME280: P=%.2f hPa\n", m.pressure);
 }
 
@@ -378,18 +380,22 @@ void startWiFi() {
     else                    WiFi.begin();
 }
 
+// První nastavení: stanice vytvoří vlastní WiFi síť se stránkou, kde se zadá domácí síť.
+// Název, heslo a limit jsou v config.h (PORTAL_*). Vrací true, když je stanice připojená
+bool openSetupPortal() {
+    DLOG(1, "  WiFi není nastavená – připoj se k síti '%s', heslo '%s'\n", PORTAL_SSID, PORTAL_PASSWORD);
+    WiFi.mode(WIFI_STA);
+    WiFiManager portal;
+    portal.setConfigPortalTimeout(PORTAL_TIMEOUT_SEC);
+    wifiConfigured = portal.autoConnect(PORTAL_SSID, PORTAL_PASSWORD);
+    if (wifiConfigured) saveWiFiChannel();
+    netBudgetStart();   // limit na NTP + POSTy počítat až od konce portálu
+    return wifiConfigured;
+}
+
 // Dokončí připojení spuštěné ve startWiFi() (nebo otevře portál prvního nastavení)
 bool connectWiFi() {
-    if (!wifiConfigured) {
-        WiFi.mode(WIFI_STA);
-        DLOGLN(1, "  První boot – otevírám portál 'LaskaKitMeteo'");
-        WiFiManager wm;
-        wm.setConfigPortalTimeout(180);
-        bool ok = wm.autoConnect("LaskaKitMeteo", "meteostation");
-        if (ok) { wifiConfigured = true; saveWiFiChannel(); }
-        netBudgetStart();   // limit na NTP + POSTy počítat až od konce portálu
-        return ok;
-    }
+    if (!wifiConfigured) return openSetupPortal();
 
     DPRINT(1, "  WiFi");
     unsigned long t0 = wifiT0;
@@ -1250,19 +1256,41 @@ void testEndLoop(bool ok) {
 #endif
 
 // ----------------------------------------
+// Zapnutí a uspání desky
+
+void startSerial() {
+    Serial.setTxBufferSize(SERIAL_TX_BUF);   // musí být před begin()
+    Serial.begin(SERIAL_BAUD);
+#if ARDUINO_USB_CDC_ON_BOOT
+    delay(100);  // čas pro USB CDC enumeraci (přes převodník CH9102F není potřeba)
+#endif
+    debugLevel = Serial ? DEBUG_LEVEL : 0;
+}
+
+// Čidla mají spínané napájení (PIN_I2C_PWR), po zapnutí potřebují chvíli na rozběh
+void sensorsPowerOn() {
+    pinMode(PIN_I2C_PWR, OUTPUT);
+    digitalWrite(PIN_I2C_PWR, HIGH);
+    delay(SENSOR_POWER_UP_MS);
+    Wire.begin(PIN_SDA, PIN_SCL);
+}
+
+// Hluboký spánek. Nevrací se: po probuzení běží program znovu od setup()
+void sleepFor(uint64_t us) {
+    if (debugLevel > 0) Serial.flush();   // poslední řádky, spánek by je uřízl
+    esp_sleep_enable_timer_wakeup(us);
+    esp_deep_sleep_start();
+}
+
+// ----------------------------------------
 // setup / loop
 
 void setup() {
     unsigned long startMs = millis();
 
-    WiFi.mode(WIFI_OFF);
+    WiFi.mode(WIFI_OFF);   // rádio až po změření baterie a teplot
     pinMode(PIN_ADC, INPUT);
-    Serial.setTxBufferSize(SERIAL_TX_BUF);   // musí být před begin()
-    Serial.begin(115200);
-#if ARDUINO_USB_CDC_ON_BOOT
-    delay(100);  // čas pro USB CDC enumeraci (přes převodník CH9102F není potřeba)
-#endif
-    debugLevel = Serial ? DEBUG_LEVEL : 0;
+    startSerial();
 
 #if defined(HAS_BUTTON) && defined(HAS_NEOPIXEL)
     checkBootButton();
@@ -1290,10 +1318,7 @@ void setup() {
     testPowerSave();
 #endif
 
-    pinMode(PIN_I2C_PWR, OUTPUT);
-    digitalWrite(PIN_I2C_PWR, HIGH);
-    delay(10);
-    Wire.begin(PIN_SDA, PIN_SCL);
+    sensorsPowerOn();
 
     // detekce výpadku napájení
     bool    powerLoss = (rtcMagic != RTC_MAGIC);
@@ -1359,9 +1384,9 @@ void setup() {
     DLOGLN(1, "");
     DLOGLN(1, "╔══════════════════════════════════════╗");
     if (useTestServers())
-        DLOGLN(1, "║ LaskaKit Meteo [EXPERIMENT+TEST]     ║");
+        DLOGLN(1, "║  Meteo Mini [EXPERIMENT+TEST]        ║");
     else
-        DLOGLN(1, "║  LaskaKit Meteo Mini [EXPERIMENT]    ║");
+        DLOGLN(1, "║  Meteo Mini [EXPERIMENT]             ║");
     DLOG(1,   "║  Boot #%-5lu  Reset: %-14s ║\n", (unsigned long)bootCount, resetStr());
     DLOG(1,   "║  RTC: %3u/%-3u   NVS: %3u/%-3u          ║\n",
          bufferCount, (uint8_t)BUFFER_MAX, nvsCount, (uint8_t)FLASH_MAX);
@@ -1550,9 +1575,7 @@ void setup() {
     DLOG(1, "\n[Časy] měření %lu ms | čekání na síť %lu ms | odeslání %lu ms | vypnutí WiFi %lu ms\n",
          tMeas - startMs, tNet - tMeas, tSent - tNet, millis() - tSent);
     DLOG(1, "\n[Spánek] běh:%lu ms → spánek:%llu ms\n\n", elapsedMs, sleepUs / 1000ULL);
-    if (debugLevel > 0) Serial.flush();   // poslední řádky, spánek by je uřízl
-    esp_sleep_enable_timer_wakeup(sleepUs);
-    esp_deep_sleep_start();
+    sleepFor(sleepUs);
 }
 
-void loop() {}
+void loop() {}   // prázdná schválně, každý cyklus proběhne v setup() a skončí spánkem

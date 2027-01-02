@@ -62,8 +62,12 @@
 
 // ── Konfigurace chování ───────────────────────────────────────────────────────
 #define SLEEP_SEC        60   // cílová perioda měření v sekundách (včetně doby běhu)
+#define SENSOR_POWER_UP_MS 10 // čekání po zapnutí napájení čidel (ms)
 #define SLEEP_MIN_SEC    30   // minimální spánek při překročení SLEEP_SEC (sekundy)
 #define BOOT_OVERHEAD_MS 60   // boot čas před millis() (ROM bootloader z deep sleep) — kompenzace driftu
+#define PORTAL_SSID      "MeteoMini"     // první nastavení WiFi: název sítě, kterou stanice vytvoří
+#define PORTAL_PASSWORD  "mojestanice"   // její heslo (aspoň 8 znaků, jinak se síť nevytvoří správně)
+#define PORTAL_TIMEOUT_SEC 180           // jak dlouho čeká na nastavení (s)
 #define WIFI_TIMEOUT_SEC 10   // max. čekání na WiFi připojení (sekundy)
 #define WIFI_FAST_TIMEOUT_MS 4000  // rychlé připojení (uložený kanál + BSSID); po selhání → běžné připojení
 #define HTTP_TIMEOUT_SEC  8   // max. čekání na jednu fázi HTTP (TCP spojení / TLS handshake / odpověď)
@@ -156,6 +160,7 @@ static const SendLevel SEND_LEVELS[] = {
 // 0 = ticho (produkce bez USB) | 1 = chyby + souhrn | 2 = normální | 3 = verbose (CSV)
 // Pokud USB CDC není připojeno, debug level se automaticky nastaví na 0.
 #define DEBUG_LEVEL       3
+#define SERIAL_BAUD  115200   // rychlost sériové linky
 #define SERIAL_TX_BUF  4096   // výpis se posílá na pozadí a nebrzdí měření ani síť (B)
 
 // ── Časová zóna (POSIX TZ string) ────────────────────────────────────────────

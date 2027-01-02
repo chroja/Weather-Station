@@ -459,6 +459,10 @@ výpadek při téměř prázdné baterii a spotřebu. Jestli jsou řádky vidět
 |---|---|---|---|
 | `SLEEP_SEC` | `15` | `60` | Perioda měření v sekundách |
 | `SLEEP_MIN_SEC` | `30` | `30` | Minimální spánek při překročení SLEEP_SEC |
+| `SENSOR_POWER_UP_MS` | `10` | beze změny | Čekání po zapnutí napájení čidel |
+| `PORTAL_SSID` | `"MeteoMini"` | dle libosti | Název sítě pro první nastavení WiFi ([sekce 6](#6-první-spuštění--nastavení-wifi)) |
+| `PORTAL_PASSWORD` | `"mojestanice"` | vlastní | Heslo té sítě, 8 až 63 znaků |
+| `PORTAL_TIMEOUT_SEC` | `180` | `180` | Jak dlouho síť pro nastavení čeká |
 | `WIFI_TIMEOUT_SEC` | `10` | `10` | Max. čekání na WiFi připojení |
 | `HTTP_TIMEOUT_SEC` | `8` | `8` | Max. čekání na jednu fázi HTTP (spojení / TLS handshake / odpověď); při překročení vrací `-1` |
 | `WIFI_FAST_TIMEOUT_MS` | `4000` | `4000` | Max. čekání na rychlé připojení k WiFi, pak následuje běžné |
@@ -473,6 +477,7 @@ výpadek při téměř prázdné baterii a spotřebu. Jestli jsou řádky vidět
 | `UV_SKIP_ALS_BELOW` | `500` | dle dat z TMEP | Pod touto hodnotou „Světlo ALS“ se UV neměří a uloží se 0; `0` = měřit vždy |
 | `LTR_TIMEOUT_MS` | `600` | `600` | Max. čekání na jednu hodnotu z LTR390 |
 | `HTTP_REUSE` | `1` | `1` | `1` = všechny tři servery přes jedno TLS spojení, `0` = pro každý POST nové ([sekce 18](#18-šetření-baterie)) |
+| `SERIAL_BAUD` | `115200` | beze změny | Rychlost sériové linky |
 | `SERIAL_TX_BUF` | `4096` | `4096` | Vyrovnávací paměť výpisu, aby Serial nebrzdil (B) |
 | `DEBUG_LEVEL` | `3` | `2` | Výchozí debug level (s USB kabelem) |
 | `TIMEZONE` | `CET-1CEST,...` | dle umístění | POSIX TZ string |
@@ -509,13 +514,17 @@ Po prvním nahrání (nebo po resetu RTC RAM) se spustí **WiFiManager konfigura
 ### Postup
 
 1. Na telefonu nebo počítači otevři seznam WiFi sítí
-2. Připoj se na síť **`LaskaKitMeteo`** (heslo: `meteostation`)
+2. Připoj se na síť **`MeteoMini`** (heslo: `mojestanice`)
 3. Automaticky se otevře konfigurační stránka (nebo přejdi na `192.168.4.1`)
 4. Klikni na **Configure WiFi**
 5. Vyber svou WiFi síť a zadej heslo
 6. Klikni na **Save** — deska se restartuje a připojí
 
 > Portál je aktivní **180 sekund**. Pokud se nikdo nepřipojí, deska přejde do deep sleep a zkusí to příští boot.
+
+> Název sítě, heslo a dobu čekání změníš v `config.h` (`PORTAL_SSID`, `PORTAL_PASSWORD`, `PORTAL_TIMEOUT_SEC`). Heslo musí mít 8 až 63 znaků.
+>
+> **Změna 2. 1. 2027:** starší firmware vytvářel síť `LaskaKitMeteo` s heslem `meteostation`. Už nastavené stanice se změna netýká, domácí WiFi zůstává uložená.
 
 > WiFi přihlašovací údaje jsou uloženy trvalá flash paměť — po výpadku napájení se obnoví automaticky.
 
@@ -531,7 +540,7 @@ Po bootu uvidíš (při `DEBUG_LEVEL=2`):
 
 ```
 ╔══════════════════════════════════════╗
-║ LaskaKit Meteo [EXPERIMENT+TEST]     ║
+║  Meteo Mini [EXPERIMENT+TEST]        ║
 ║  Boot #1                             ║
 ║  RTC:   0/112   NVS:   0/150         ║
 ║  Čas:  nesynchronizováno             ║
@@ -647,7 +656,7 @@ Pokud chceš smazat uloženou WiFi síť (např. při přesunu na jiné místo):
 1. Restartuj desku a drž tlačítko IO5
 2. Podrž do **modré zóny** (10,5–12 s, jen modrá bez druhé barvy)
 3. Uvolni → potvrď blikáním (nebo zruš opětovným stiskem)
-4. Deska se restartuje a spustí konfigurační portál `LaskaKitMeteo`
+4. Deska se restartuje a spustí konfigurační portál `MeteoMini`
 
 Viz [sekce 14 — Boot tlačítko](#14-boot-tlačítko-pouze-v41).
 
@@ -818,7 +827,7 @@ debugLevel = Serial ? DEBUG_LEVEL : 0;
 
 ```
 ╔══════════════════════════════════════╗
-║ LaskaKit Meteo [EXPERIMENT+TEST]     ║  ← TEST_MODE je zapnutý
+║  Meteo Mini [EXPERIMENT+TEST]        ║  ← TEST_MODE je zapnutý
 ║  Boot #42                            ║  ← 42. probuzení od posledního výpadku
 ║  RTC:  87/112   NVS:  23/150         ║  ← RTC buffer + NVS flash
 ║  Čas:  2026-03-01 14:23:05           ║  ← odhadnutý lokální čas
@@ -857,7 +866,7 @@ wakeup
    │   │   barvy a časy zón viz sekce 14 (krok BTN_ZONE_STEP_MS)
    │   ├─ zóna 0 nebo 11 (zelená), 4–6 (rezerva) → bez akce
    │   └─ zóna 1–3, 7–10 → potvrzovací blikání 5s; stisk = zrušení, timeout = akce + restart
-   ├─ I2C power ON, Wire.begin
+   ├─ sensorsPowerOn() — I2C power ON, Wire.begin
    ├─ Detekce výpadku napájení (rtcMagic)
    │   ├─ výpadek: reset RTC proměnných, načti nvsCount z NVS
    │   └─ probíhá přenos ven → transportWait(): 10 min modré blikání, pak restart
@@ -874,7 +883,7 @@ wakeup
    │   └─ readLTR390()     — ALS, pak UVS (čeká jen na hotovou hodnotu); při malém světle UVS přeskočí → 0
    │
    ├─ [WiFi + NTP]  ← jen když se má odesílat; PŘED uložením do bufferu (aby timestamp byl platný)
-   │   ├─ první boot → WiFiManager portál (180s timeout)
+   │   ├─ první boot → openSetupPortal(): WiFiManager portál (PORTAL_TIMEOUT_SEC)
    │   ├─ ostatní   → connectWiFi() počká na rychlé připojení (uložený kanál + BSSID), po selhání běžné
    │   ├─ [NTP]  syncNTP() jen 1× za NTP_SYNC_INTERVAL_SEC → aktualizuje lastNTPTime
    │   └─ if (m.timestamp==0 && lastNTPTime>0) m.timestamp = lastNTPTime
@@ -894,7 +903,7 @@ wakeup
    │
    ├─ uzavřít TLS spojení, WiFi.disconnect()
    ├─ I2C power OFF
-   └─ deep sleep na max(30s, SLEEP_SEC×1000 - elapsed_ms)
+   └─ sleepFor(): deep sleep na max(30s, SLEEP_SEC×1000 - elapsed_ms)
 ```
 
 Veškerá logika je v `setup()`. `loop()` je prázdný — po `esp_deep_sleep_start()` se nikdy nedostane.
